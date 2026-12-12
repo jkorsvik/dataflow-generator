@@ -4,7 +4,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -12,24 +11,25 @@ permissions:
 
 jobs:
   publish:
-    if: github.event_name == 'release' && github.event.action == 'published'
-    name: Build and publish Python distributions to PyPI
+    name: Build and publish to PyPI
     runs-on: ubuntu-latest
     container: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     environment: production
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install build tool
+      - name: Install dependencies
         run: uv sync --dev
 
-      - name: Build package
+      - name: Run checks
+        run: |
+          uv run ruff check .
+          uv run mypy src/
+          uv run pytest
+
+      - name: Build distribution
         run: uv build
 
-      #- name: Install Twine
-      #  run: uv pip install twine
-
-      - name: Publish package distributions to PyPI (twine)
-        run: uv publish -t ${{ secrets.PYPI_API_TOKEN }}
+      - name: Publish to PyPI
+        run: uv publish --token ${{ secrets.PYPI_API_TOKEN }}
