@@ -1,70 +1,94 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
 
 [project]
 name = "data-flow-generator"
-version = "0.2.4"
-description = "Interactive data flow visualization tool for database dumps"
+version = "1.0.0"
+description = "Interactive data lineage visualization and DROP-impact analyzer for SQL, Denodo VQL, and dbt"
 readme = "README.md"
+license = { text = "MIT" }
 authors = [{ name = "Jon-Mikkel Korsvik", email = "jkorsvik@outlook.com" }]
-license = "MIT"
+requires-python = ">=3.12"
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Documentation",
 ]
 keywords = [
     "dataflow",
-    "visualization",
+    "lineage",
+    "sql",
     "vql",
     "denodo",
+    "dbt",
+    "visualization",
     "diagram",
-    "data-flow-generator",
-    "generator",
 ]
-requires-python = ">=3.12"
 dependencies = [
-    "colorama==0.4.6",
-    "narwhals==1.38.1",
-    "networkx==3.4.2",
-    "numpy>=2.2.4",
-    "packaging>=24.2",
-    "python-dotenv==1.1.0",
-    "pyvis>=0.3.2",
-    "rapidfuzz==3.13.0",
-    "readchar==4.2.1",
-    "questionary>=2.0.1",
-    "pandas-stubs>=2.2.3.250308",
-    "types-pygments>=2.19.0.20250305",
-    "types-colorama>=0.4.15.20240311",
-    "types-networkx>=3.4.2.20250507",
-    "platformdirs>=4.2.2",             # Added for platform-agnostic data directory
-    "sqlfluff>=3.4.0",
-    "sqlparse>=0.5.3",
-    "sqlglot[rs]>=26.16.4",
+    "sqlglot[rs]>=26.16.0",
+    "pyyaml>=6.0.2",
 ]
 
 [project.scripts]
-data-flow-cli = "data_flow_generator.dataflow:main"
-data-flow-generator = "data_flow_generator.dataflow:main"
-data-flow-command = "data_flow_generator.dataflow_command:main"
+dataflow = "data_flow_generator.cli:main"
+data-flow = "data_flow_generator.cli:main"
+data-flow-generator = "data_flow_generator.cli:main"
+data-flow-command = "data_flow_generator.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/jkorsvik/dataflow-generator"
+Repository = "https://github.com/jkorsvik/dataflow-generator"
 Documentation = "https://github.com/jkorsvik/dataflow-generator/blob/main/README.md"
 
-[tool.coverage.run]
-omit = []
-
-[project.optional-dependencies]
-dev = ["mypy>=1.15.0", "pytest>=8.3.5", "pytest-cov>=4.0", "anybadge>=1.16.0"]
-
 [dependency-groups]
-dev = ["mypy>=1.15.0", "pytest>=8.3.5", "pytest-cov>=4.0", "anybadge>=1.16.0"]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=8.3.5",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.9.0",
+    "types-pyyaml>=6.0.12",
+]
 
-# Add this section to map the src directory to the package name
-[tool.setuptools]
-package-dir = { "data_flow_generator" = "src" }
-packages = ["data_flow_generator"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_flow_generator"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra --cov=data_flow_generator --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["src/data_flow_generator"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
