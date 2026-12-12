@@ -61,7 +61,13 @@ dataflow drop-script schema.sql raw_orders --cascade -o drop.sql
 ## Python API
 
 ```python
-from data_flow_generator import parse, focused_subgraph, trace_column_lineage, generate_drop_script, render_html
+from data_flow_generator import (
+    parse,
+    focused_subgraph,
+    trace_column_lineage,
+    generate_drop_script,
+    render_html,
+)
 
 graph = parse("path/to/schema.sql")
 sub = focused_subgraph(graph, ["mart_orders"], max_depth=2)
