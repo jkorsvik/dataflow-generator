@@ -289,6 +289,10 @@ def test_dbt_v21_columns_semantic_models_metrics_and_jinja_vars(tmp_path: Path) 
     nodes = g.node_map()
     assert nodes["semantic_model.analytics.orders_sm"].type == NodeType.DBT_SEMANTIC_MODEL
     assert nodes["metric.analytics.total_revenue"].type == NodeType.DBT_METRIC
+    assert nodes["model.analytics.fct_orders"].metadata.get("layer") == "fact"
+    assert nodes["source.analytics.raw.orders"].metadata.get("layer") == "source"
+    assert nodes["semantic_model.analytics.orders_sm"].metadata.get("layer") == "semantic"
+    assert nodes["metric.analytics.total_revenue"].metadata.get("layer") == "metric"
     fct_cols = {c.name for c in nodes["model.analytics.fct_orders"].columns}
     assert {"order_id", "amount_usd"} <= fct_cols
 
@@ -350,8 +354,99 @@ metrics:
     assert "exposure.shop_dbt.board_deck" in pnodes
     assert "metric.shop_dbt.item_count" in pnodes
     assert "snapshot.shop_dbt.items_snap" in pnodes
+    assert pnodes["model.shop_dbt.stg_items"].metadata.get("layer") == "staging"
+    assert pnodes["model.shop_dbt.fct_shop"].metadata.get("layer") == "fact"
+    assert pnodes["snapshot.shop_dbt.items_snap"].metadata.get("layer") == "snapshot"
+    assert pnodes["exposure.shop_dbt.board_deck"].metadata.get("layer") == "exposure"
+    assert pnodes["metric.shop_dbt.item_count"].metadata.get("layer") == "metric"
     assert pnodes["model.shop_dbt.stg_items"].columns[0].is_pk is True
     assert any(
         e.source == "source.shop_dbt.erp.items" and e.target == "model.shop_dbt.stg_items"
         for e in pg.edges
     )
+
+
+def test_dbt_layer_classification_and_materialized_drop(tmp_path) -> None:
+    from data_flow_generator.exporters import generate_drop_script
+    from data_flow_generator.parsers.dbt import parse_dbt_manifest
+
+    manifest = {
+        "metadata": {"adapter_type": "postgres", "project_name": "bank"},
+        "sources": {},
+        "nodes": {
+            "model.bank.rv_likviditet_seg_aggr": {
+                "resource_type": "model",
+                "name": "rv_likviditet_seg_aggr",
+                "schema": "vault",
+                "config": {"materialized": "TABLE"},
+                "depends_on": {"nodes": []},
+            },
+            "model.bank.bv_customer_risk": {
+                "resource_type": "model",
+                "name": "bv_customer_risk",
+                "schema": "bv",
+                "config": {"materialized": "incremental"},
+                "depends_on": {"nodes": ["model.bank.rv_likviditet_seg_aggr"]},
+            },
+            "model.bank.int_positions": {
+                "resource_type": "model",
+                "name": "int_positions",
+                "schema": "prep",
+                "config": {"materialized": "ephemeral"},
+                "depends_on": {"nodes": ["model.bank.bv_customer_risk"]},
+            },
+            "model.bank.dim_account": {
+                "resource_type": "model",
+                "name": "dim_account",
+                "schema": "mart",
+                "config": {"materialized": "table"},
+                "depends_on": {"nodes": ["model.bank.int_positions"]},
+            },
+            "model.bank.mart_liquidity": {
+                "resource_type": "model",
+                "name": "mart_liquidity",
+                "schema": "mart",
+                "config": {"materialized": "materialized_view"},
+                "depends_on": {"nodes": ["model.bank.dim_account"]},
+            },
+            "model.bank.v_custom": {
+                "resource_type": "model",
+                "name": "v_custom",
+                "schema": "reporting",
+                "config": {"materialized": "view"},
+                "depends_on": {"nodes": ["model.bank.dim_account"]},
+            },
+        },
+        "semantic_models": {},
+        "metrics": {},
+        "exposures": {},
+    }
+    g = parse_dbt_manifest(manifest)
+    nm = g.node_map()
+    assert nm["model.bank.rv_likviditet_seg_aggr"].metadata == {
+        "materialized": "table",
+        "layer": "raw_vault",
+    }
+    assert nm["model.bank.bv_customer_risk"].metadata.get("layer") == "business_vault"
+    assert nm["model.bank.int_positions"].metadata.get("layer") == "intermediate"
+    assert nm["model.bank.dim_account"].metadata.get("layer") == "dimension"
+    assert nm["model.bank.mart_liquidity"].metadata.get("layer") == "mart"
+    assert nm["model.bank.v_custom"].metadata.get("layer") == "mart"
+
+    drop_sql = generate_drop_script(g, ["model.bank.rv_likviditet_seg_aggr"])
+    assert "DROP TABLE IF EXISTS vault.rv_likviditet_seg_aggr;" in drop_sql
+    assert "DROP TABLE IF EXISTS bv.bv_customer_risk;" in drop_sql
+    assert "DROP TABLE IF EXISTS mart.dim_account;" in drop_sql
+    assert "DROP MATERIALIZED VIEW IF EXISTS mart.mart_liquidity;" in drop_sql
+    assert "DROP VIEW IF EXISTS reporting.v_custom;" in drop_sql
+    assert "int_positions" not in drop_sql
+
+    proj = tmp_path / "vault_proj"
+    (proj / "models" / "vault").mkdir(parents=True)
+    (proj / "dbt_project.yml").write_text("name: vault_proj\n", encoding="utf-8")
+    (proj / "models" / "vault" / "custom_seg.sql").write_text(
+        "{{ config(materialized='TABLE') }}\nSELECT 1 AS id", encoding="utf-8"
+    )
+    pg = parse(proj)
+    cm = pg.node_map()["model.vault_proj.custom_seg"]
+    assert cm.metadata == {"layer": "raw_vault", "materialized": "table"}

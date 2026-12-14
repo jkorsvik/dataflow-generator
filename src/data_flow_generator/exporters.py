@@ -130,11 +130,23 @@ def generate_drop_script(
         " CASCADE" if cascade and resolved_dialect not in {Dialect.MYSQL, Dialect.TSQL} else ""
     )
     for node in ordered_nodes:
-        if node.type == NodeType.MATERIALIZED_VIEW and resolved_dialect != Dialect.SNOWFLAKE:
+        if node.type == NodeType.DBT_MODEL:
+            mat = str(node.metadata.get("materialized") or "").strip().lower()
+            if mat == "ephemeral":
+                continue
+            if mat in {"table", "incremental"}:
+                obj_kw = "TABLE"
+            elif mat == "materialized_view" and resolved_dialect != Dialect.SNOWFLAKE:
+                obj_kw = "MATERIALIZED VIEW"
+            elif mat == "dynamic_table":
+                obj_kw = "DYNAMIC TABLE"
+            else:
+                obj_kw = "VIEW"
+        elif node.type == NodeType.MATERIALIZED_VIEW and resolved_dialect != Dialect.SNOWFLAKE:
             obj_kw = "MATERIALIZED VIEW"
         elif node.type == NodeType.WRAPPER:
             obj_kw = "WRAPPER"
-        elif node.type in {NodeType.VIEW, NodeType.BASE_VIEW, NodeType.DBT_MODEL}:
+        elif node.type in {NodeType.VIEW, NodeType.BASE_VIEW}:
             obj_kw = "VIEW"
         else:
             obj_kw = "TABLE"
