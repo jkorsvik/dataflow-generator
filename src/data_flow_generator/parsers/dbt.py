@@ -215,6 +215,103 @@ def _extract_sql_column_lineage_for_dbt(
     return out_cols, deduped
 
 
+_DBT_LAYER_TOKEN_RULES: tuple[tuple[frozenset[str], str], ...] = (
+    (frozenset({"raw_vault", "rawvault", "vault", "rv"}), "raw_vault"),
+    (frozenset({"business_vault", "businessvault", "bv"}), "business_vault"),
+    (frozenset({"staging", "stage", "bronze", "landing", "raw"}), "staging"),
+    (frozenset({"intermediate", "int", "silver", "prep", "core"}), "intermediate"),
+    (frozenset({"dimensions", "dimension", "dim"}), "dimension"),
+    (frozenset({"facts", "fact", "fct"}), "fact"),
+    (
+        frozenset(
+            {
+                "marts",
+                "mart",
+                "reporting",
+                "reports",
+                "gold",
+                "presentation",
+                "consumption",
+                "msmt",
+                "analytics",
+            }
+        ),
+        "mart",
+    ),
+)
+
+
+def _classify_text_tokens(raw: str) -> str | None:
+    low = raw.strip().lower()
+    if not low:
+        return None
+    if "raw_vault" in low or "rawvault" in low:
+        return "raw_vault"
+    if "business_vault" in low or "businessvault" in low:
+        return "business_vault"
+    for tok in re.split(r"[/\\._\-\s]+", low):
+        if not tok:
+            continue
+        for keywords, layer in _DBT_LAYER_TOKEN_RULES:
+            if tok in keywords:
+                return layer
+    return None
+
+
+def _classify_dbt_layer(
+    node_type: NodeType,
+    label: str,
+    folder: str,
+    schema: str,
+    tags: list[str],
+    materialized: str,
+) -> str:
+    type_defaults = {
+        NodeType.DBT_SOURCE: "source",
+        NodeType.DBT_SEED: "seed",
+        NodeType.DBT_SNAPSHOT: "snapshot",
+        NodeType.DBT_SEMANTIC_MODEL: "semantic",
+        NodeType.DBT_METRIC: "metric",
+        NodeType.DBT_EXPOSURE: "exposure",
+        NodeType.CTE: "cte",
+    }
+    if node_type in type_defaults:
+        return type_defaults[node_type]
+    if node_type != NodeType.DBT_MODEL:
+        return "model"
+
+    base = label.rsplit(".", 1)[-1].strip().lower()
+    if base.startswith(("stg_", "stage_", "base_", "src_")):
+        return "staging"
+    if base.startswith(
+        ("rv_", "hub_", "lnk_", "link_", "sat_", "h_", "l_", "s_", "eff_sat_", "ma_sat_", "tlink_")
+    ):
+        return "raw_vault"
+    if base.startswith(("bv_", "pit_", "brg_", "bridge_")):
+        return "business_vault"
+    if base.startswith(("int_", "prep_", "wrk_", "tmp_")):
+        return "intermediate"
+    if base.startswith("dim_"):
+        return "dimension"
+    if base.startswith(("fct_", "fact_")):
+        return "fact"
+    if base.startswith(("mart_", "dm_", "rpt_", "rep_", "obt_", "kpi_", "aggr_", "agg_")):
+        return "mart"
+
+    if materialized.strip().lower() == "ephemeral":
+        return "intermediate"
+
+    for candidate in (folder, schema):
+        hit = _classify_text_tokens(candidate)
+        if hit:
+            return hit
+    for tag in tags:
+        hit = _classify_text_tokens(tag)
+        if hit:
+            return hit
+    return "model"
+
+
 def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
     """Parse a dbt manifest.json dictionary (v10–v12) into a DataFlowGraph."""
     nodes: dict[str, Node] = {}
@@ -241,7 +338,9 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             description=str(src.get("description") or ""),
             tags=[str(t) for t in src.get("tags") or []],
             columns=_extract_manifest_columns(src.get("columns")),
-            metadata={"source_name": source_name},
+            metadata={"source_name": source_name, "layer": "source"}
+            if source_name
+            else {"layer": "source"},
         )
 
     raw_nodes = data.get("nodes") or {}
@@ -262,20 +361,31 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         full = ".".join(p for p in (db, schema, name) if p) or name
         code = item.get("raw_code") or item.get("compiled_code") or item.get("raw_sql")
         config = item.get("config") or {}
-        mat = config.get("materialized", "") if isinstance(config, dict) else ""
+        mat = (
+            str(config.get("materialized") or "").strip().lower()
+            if isinstance(config, dict)
+            else ""
+        )
+        label = str(item.get("name") or name)
+        node_type = _map_dbt_resource_type(rtype)
+        tags = [str(t) for t in item.get("tags") or []]
+        layer = _classify_dbt_layer(node_type, label, folder, schema, tags, mat)
+        meta: dict[str, Any] = {"layer": layer}
+        if mat:
+            meta["materialized"] = mat
         nodes[uid] = Node(
             id=uid,
-            label=str(item.get("name") or name),
+            label=label,
             full_name=full,
-            type=_map_dbt_resource_type(rtype),
+            type=node_type,
             database=db,
             schema=schema,
             folder=folder,
             definition=str(code) if code else None,
             description=str(item.get("description") or ""),
-            tags=[str(t) for t in item.get("tags") or []],
+            tags=tags,
             columns=_extract_manifest_columns(item.get("columns")),
-            metadata={"materialized": mat} if mat else {},
+            metadata=meta,
         )
 
     raw_semantic = data.get("semantic_models") or {}
@@ -310,6 +420,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             type=NodeType.DBT_SEMANTIC_MODEL,
             description=str(sm.get("description") or ""),
             columns=sm_cols,
+            metadata={"layer": "semantic"},
         )
 
     raw_metrics = data.get("metrics") or {}
@@ -317,6 +428,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         if not isinstance(met, dict):
             continue
         m_name = str(met.get("name") or uid)
+        m_meta: dict[str, Any] = {"metric_type": str(met.get("type") or ""), "layer": "metric"}
         nodes[uid] = Node(
             id=uid,
             label=m_name,
@@ -324,7 +436,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             type=NodeType.DBT_METRIC,
             description=str(met.get("description") or ""),
             tags=[str(t) for t in met.get("tags") or []],
-            metadata={"metric_type": str(met.get("type") or "")},
+            metadata=m_meta,
         )
 
     raw_exposures = data.get("exposures") or {}
@@ -332,6 +444,10 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         if not isinstance(exp_item, dict):
             continue
         name = str(exp_item.get("name") or uid)
+        e_meta: dict[str, Any] = {
+            "exposure_type": str(exp_item.get("type") or ""),
+            "layer": "exposure",
+        }
         nodes[uid] = Node(
             id=uid,
             label=name,
@@ -339,7 +455,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             type=NodeType.DBT_EXPOSURE,
             description=str(exp_item.get("description") or ""),
             tags=[str(t) for t in exp_item.get("tags") or []],
-            metadata={"exposure_type": str(exp_item.get("type") or "")},
+            metadata=e_meta,
         )
 
     # Wire edges from depends_on across nodes, semantic_models, metrics, and exposures
@@ -454,6 +570,9 @@ def _wire_dbt_sql_dependencies(
                 label=name,
                 full_name=f"{pkg}.{name}" if pkg else name,
                 type=NodeType.DBT_MODEL,
+                metadata={
+                    "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, "", "", [], ""),
+                },
             )
         ref_lookup[name.lower()] = uid
         return uid
@@ -470,6 +589,7 @@ def _wire_dbt_sql_dependencies(
                 full_name=f"{src_name}.{tbl_name}",
                 type=NodeType.DBT_SOURCE,
                 folder=src_name,
+                metadata={"source_name": src_name, "layer": "source"},
             )
         source_lookup[key] = uid
         return uid
@@ -621,7 +741,7 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                         ),
                         tags=[str(t) for t in (tbl.get("tags") or src_group.get("tags") or [])],
                         columns=_extract_yaml_columns(tbl.get("columns")),
-                        metadata={"source_name": src_name},
+                        metadata={"source_name": src_name, "layer": "source"},
                     )
                     source_lookup[(src_name.lower(), tbl_name.lower())] = uid
 
@@ -665,8 +785,9 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                 label=seed_name,
                 full_name=seed_name,
                 type=NodeType.DBT_SEED,
-                folder=str(csv_path.parent.relative_to(root)),
+                folder=str(csv_path.parent.relative_to(root)).replace("\\", "/"),
                 columns=seed_cols,
+                metadata={"layer": "seed"},
             )
             ref_lookup[seed_name.lower()] = uid
 
@@ -681,23 +802,30 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             uid = f"model.{project_name}.{name}"
             sql_text = sql_path.read_text(encoding="utf-8", errors="ignore")
             mat_match = CONFIG_MAT_RE.search(sql_text)
+            mat = mat_match.group(1).lower() if mat_match else ""
             schema_match = CONFIG_SCHEMA_RE.search(sql_text)
             alias_match = CONFIG_ALIAS_RE.search(sql_text)
             schema = schema_match.group(1) if schema_match else ""
             alias = alias_match.group(1) if alias_match else name
+            folder = str(sql_path.parent.relative_to(root)).replace("\\", "/")
             desc, tags, yml_cols = model_docs.get(name.lower(), ("", [], []))
+            meta: dict[str, Any] = {
+                "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, folder, schema, tags, mat),
+            }
+            if mat:
+                meta["materialized"] = mat
             nodes[uid] = Node(
                 id=uid,
                 label=name,
                 full_name=f"{schema}.{alias}" if schema else alias,
                 type=NodeType.DBT_MODEL,
                 schema=schema,
-                folder=str(sql_path.parent.relative_to(root)),
+                folder=folder,
                 definition=sql_text.strip(),
                 description=desc,
                 tags=tags,
                 columns=yml_cols,
-                metadata={"materialized": mat_match.group(1)} if mat_match else {},
+                metadata=meta,
             )
             ref_lookup[name.lower()] = uid
             sql_entries.append((uid, sql_path, NodeType.DBT_MODEL, sql_text))
@@ -715,8 +843,9 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                 label=name,
                 full_name=name,
                 type=NodeType.DBT_SNAPSHOT,
-                folder=str(sql_path.parent.relative_to(root)),
+                folder=str(sql_path.parent.relative_to(root)).replace("\\", "/"),
                 definition=sql_text.strip(),
+                metadata={"layer": "snapshot"},
             )
             ref_lookup[name.lower()] = uid
             sql_entries.append((uid, sql_path, NodeType.DBT_SNAPSHOT, sql_text))
@@ -749,6 +878,7 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             type=NodeType.DBT_EXPOSURE,
             description=str(exp_doc.get("description") or ""),
             tags=[str(t) for t in exp_doc.get("tags") or []],
+            metadata={"layer": "exposure"},
         )
         for dep_raw in exp_doc.get("depends_on") or []:
             dep_uid = _resolve_depends_on_str(str(dep_raw))
@@ -765,6 +895,7 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             type=NodeType.DBT_METRIC,
             description=str(met_doc.get("description") or ""),
             tags=[str(t) for t in met_doc.get("tags") or []],
+            metadata={"layer": "metric"},
         )
         tp = met_doc.get("type_params") or {}
         if isinstance(tp, dict):
@@ -800,7 +931,13 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
     model_id = f"model.{model_name}"
     schema_match = CONFIG_SCHEMA_RE.search(content)
     mat_match = CONFIG_MAT_RE.search(content)
+    mat = mat_match.group(1).lower() if mat_match else ""
     schema = schema_match.group(1) if schema_match else ""
+    meta: dict[str, Any] = {
+        "layer": _classify_dbt_layer(NodeType.DBT_MODEL, model_name, "", schema, [], mat),
+    }
+    if mat:
+        meta["materialized"] = mat
     nodes: dict[str, Node] = {
         model_id: Node(
             id=model_id,
@@ -809,7 +946,7 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
             type=NodeType.DBT_MODEL,
             schema=schema,
             definition=content.strip(),
-            metadata={"materialized": mat_match.group(1)} if mat_match else {},
+            metadata=meta,
         )
     }
     edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}

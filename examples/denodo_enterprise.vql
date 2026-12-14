@@ -1,0 +1,83 @@
+CONNECT DATABASE enterprise;
+
+CREATE OR REPLACE DATASOURCE JDBC raw_erp.ds_postgres_erp
+FOLDER = '/00_sources/erp'
+DRIVERCLASSNAME = 'org.postgresql.Driver';
+
+CREATE OR REPLACE DATASOURCE DF raw_crm.ds_crm_events
+FOLDER = '/00_sources/crm';
+
+CREATE OR REPLACE WRAPPER JDBC raw_erp.w_customers
+FOLDER = '/00_wrappers/erp'
+DATASOURCENAME = raw_erp.ds_postgres_erp;
+
+CREATE OR REPLACE WRAPPER JDBC raw_erp.w_orders
+FOLDER = '/00_wrappers/erp'
+DATASOURCENAME = raw_erp.ds_postgres_erp;
+
+CREATE OR REPLACE WRAPPER DF raw_crm.w_events
+FOLDER = '/00_wrappers/crm'
+DATASOURCENAME = raw_crm.ds_crm_events;
+
+CREATE OR REPLACE TABLE raw_erp.t_customers (id:long, email:text, country_code:text)
+FOLDER = '/01_base/erp'
+DESCRIPTION = 'Customer master base view from ERP'
+ADD SEARCHMETHOD raw_erp.t_customers (
+    OUTPUTLIST (id, email, country_code)
+    WRAPPER (jdbc raw_erp.w_customers)
+);
+
+CREATE OR REPLACE TABLE raw_erp.t_orders (id:long, customer_id:long, total:decimal, created_at:timestamp)
+FOLDER = '/01_base/erp'
+ADD SEARCHMETHOD raw_erp.t_orders (
+    OUTPUTLIST (id, customer_id, total, created_at)
+    WRAPPER (jdbc raw_erp.w_orders)
+);
+
+CREATE OR REPLACE TABLE raw_crm.t_events (event_id:text, customer_id:long, event_type:text)
+FOLDER = '/01_base/crm'
+ADD SEARCHMETHOD raw_crm.t_events (
+    OUTPUTLIST (event_id, customer_id, event_type)
+    WRAPPER (df raw_crm.w_events)
+);
+
+CREATE OR REPLACE ASSOCIATION a_customer_orders REFERENTIAL CONSTRAINT
+ENDPOINT customers raw_erp.t_customers
+ENDPOINT orders raw_erp.t_orders;
+
+CREATE OR REPLACE VIEW stg_core.v_active_customers (id:long, email:text, order_cnt:long)
+FOLDER = '/02_staging/customers'
+DESCRIPTION = 'Active customers enriched with ERP profile; source>>raw_crm.t_events<<source'
+AS
+WITH recent_orders AS (
+    SELECT customer_id, count(*) AS order_cnt
+    FROM raw_erp.t_orders
+    GROUP BY customer_id
+)
+SELECT c.id, c.email, ro.order_cnt
+FROM raw_erp.t_customers c
+LEFT JOIN recent_orders ro ON c.id = ro.customer_id;
+
+CREATE OR REPLACE INTERFACE VIEW int_sales.iv_order_metrics (id:long, email:text, total:decimal)
+FOLDER = '/03_integration/sales';
+
+ALTER INTERFACE VIEW int_sales.iv_order_metrics
+SET IMPLEMENTATION int_sales.v_order_metrics_impl;
+
+CREATE OR REPLACE VIEW int_sales.v_order_metrics_impl (id:long, email:text, total:decimal)
+FOLDER = '/03_integration/sales'
+AS
+SELECT o.id, c.email, o.total
+FROM raw_erp.t_orders o
+JOIN stg_core.v_active_customers c ON o.customer_id = c.id;
+
+CREATE OR REPLACE VIEW data_market.dm_executive_kpis (total_orders:long, gross_revenue:decimal)
+FOLDER = '/04_marts/executive'
+DESCRIPTION = 'Executive KPI summary mart'
+AS
+WITH customer_rollups AS (
+    SELECT count(*) AS total_customers FROM stg_core.v_active_customers
+)
+SELECT count(m.id) AS total_orders, sum(m.total) AS gross_revenue
+FROM int_sales.iv_order_metrics m
+CROSS JOIN customer_rollups;
