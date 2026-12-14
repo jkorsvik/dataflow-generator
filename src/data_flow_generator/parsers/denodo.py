@@ -1403,6 +1403,29 @@ class DenodoParser:
         for stmt_tokens, raw_stmt in _split_token_statements(tokens, content):
             self._process_statement(stmt_tokens, raw_stmt)
 
+        for (src_id, tgt_id, kind), mappings in list(self.edges.items()):
+            if kind != EdgeKind.IMPLEMENTATION or mappings:
+                continue
+            src_node = self.nodes.get(src_id)
+            tgt_node = self.nodes.get(tgt_id)
+            if not src_node or not tgt_node or not src_node.columns or not tgt_node.columns:
+                continue
+            src_by_lower: dict[str, str] = {}
+            for col in src_node.columns:
+                if col.name:
+                    src_by_lower.setdefault(col.name.lower(), col.name)
+            inferred = [
+                ColumnMapping(
+                    source_column=src_by_lower[col.name.lower()],
+                    target_column=col.name,
+                    transform="direct",
+                )
+                for col in tgt_node.columns
+                if col.name and col.name.lower() in src_by_lower
+            ]
+            if inferred:
+                self.edges[(src_id, tgt_id, kind)] = merge_column_mappings(mappings, inferred)
+
         graph = DataFlowGraph(
             nodes=sorted(self.nodes.values(), key=lambda nd: nd.id),
             edges=sorted(

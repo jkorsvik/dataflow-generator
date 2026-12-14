@@ -217,6 +217,18 @@ def test_denodo_full_vql_stack_and_associations() -> None:
         for e in trace["edges"]
     )
 
+    # Column lineage propagates across interface implementation edges
+    impl_trace = trace_column_lineage(graph, "edw.iv_sales", "net_amount")
+    assert any(
+        e["source"] == "edw.v_sales_enriched"
+        and e["target"] == "edw.iv_sales"
+        and e["source_column"] == "net_amount"
+        and e["target_column"] == "net_amount"
+        and e["transform"] == "direct"
+        for e in impl_trace["edges"]
+    )
+    assert ["edw.bv_orders", "gross_amount"] in impl_trace["nodes"]
+
     # Check paths_between across full 4-layer stack excludes unrelated branches
     on_path, path_edges = paths_between(graph, "edw.ds_erp", "edw.iv_sales")
     assert {
