@@ -40,6 +40,9 @@ jobs:
         shell: bash
         run: |
           uv build --no-sources
+          for file in dist/*.whl dist/*.tar.gz; do
+            echo "::notice title=Distribution SHA-256::$(sha256sum "$file")"
+          done
           args=(--dist dist)
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
           uv run --locked python scripts/check_wheel.py "${args[@]}"
