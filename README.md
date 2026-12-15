@@ -43,9 +43,9 @@ Save text as UTF-8 or UTF-16 with a byte order mark. This includes SQL Server sc
 - **SQL** uses SQLGlot for 13 dialect choices including ANSI SQL, PostgreSQL, Snowflake, Redshift, BigQuery, DuckDB, Spark / Databricks, ClickHouse, Trino / Presto, MySQL, T-SQL, Oracle and SQLite. Coverage includes tables, views, materialized views, CTEs, CTAS, several DML forms, session context, key constraints and column mappings. Use `--dialect` if automatic detection selects the wrong parser.
 - **Denodo VQL** covers data sources, wrappers, base views, views, interfaces, associations and implementation links. Folders, descriptions and parsed expressions can provide additional evidence.
 - **dbt** accepts a `target/manifest.json`, a directory containing `dbt_project.yml`, or a SQL model. A manifest can add compiled SQL, sources, exposures, metrics and semantic models. A project scan can use seeds, snapshots, YAML and common Jinja references. Arbitrary macros and dynamic SQL may be unresolved.
+- **DataFlow graph JSON** can reload a previous export. The graph describes dependencies known to the parser when it ran.
 
 Use the [orders project](examples/dbt_orders) to trace a dbt metric. Run `dataflow columns examples/dbt_orders metric.shop.weekly_sales weekly_sales` in this checkout, or `.\dataflow.cmd columns dbt_orders metric.shop.weekly_sales weekly_sales` in the Windows kit. Expect 13 mappings through net sales to `amount` and `discount` on `sales.orders`. Scans read simple metrics under models, derived and cumulative inputs, ratios, conversion references and older semantic measures. A constant such as `expr: 1` produces a model link without assigning it to an arbitrary field. Check the warnings from `dataflow inspect` for macros and missing inputs.
-- **DataFlow graph JSON** can reload a previous export. The graph describes dependencies known to the parser when it ran.
 
 Support varies by construct and dialect. Check parser warnings and the **Lineage coverage** dialog. A mapped link has one or more recorded column relationships. It can still omit expressions. Join keys may change which rows qualify without contributing values.
 
