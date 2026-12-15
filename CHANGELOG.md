@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0rc1
+
+- Add `dataflow --version` and test the built wheel with both dependency options on Linux and Windows. Manual CI runs produce downloadable packages. Stable publication uses the same tested files.
+
+- The offline viewer adds column search, transformation evidence, impact reports, snapshot comparison and CSV exports. It works without a server.
+- `dataflow build --structure-only` and `structure_only_graph` omit definitions, source paths and descriptive metadata. Identifiers and relationships remain visible.
+- **CLI behavior change** · `drop-script` lists the requested targets by default. Use `--include-dependents` for downstream objects. The Python function retains its previous default.
+- Preserve the source text of DDL statements when token positions are available. Handle both SQLGlot spellings of the FROM and WITH clauses and detect the Snowflake sample correctly.
+- Support SQLGlot 26.16.3 through the 30.x series. The optional `fast` extra uses SQLGlot's C extension in place of its deprecated Rust extension.
+- Compute dependency cycles without recursive calls, and preserve unsupported transformation types as unknown. Literal template markers in SQL now survive HTML generation.
+
 ## [1.0.0] - 2026-12-12
 
 ### Breaking & Architectural Modernization

@@ -160,3 +160,18 @@ def test_sql_invalid_raises() -> None:
         parse_sql("   ", dialect=Dialect.POSTGRES)
     with pytest.raises(InvalidSQLError):
         parse_sql("hello world no sql", dialect=Dialect.POSTGRES)
+
+
+def test_preserves_source_ddl_without_crossing_statement_boundaries() -> None:
+    create = "create view sale as\nselect 'a;b' AS tag, amount from raw_orders o"
+    later = "-- preserve this comment, too\nCREATE VIEW result AS select * from sale"
+    sql = f";{create};;\n{later}; -- trailing comment"
+    nodes = parse_sql(sql, dialect=Dialect.POSTGRES).node_map()
+    assert nodes["sale"].definition == create
+    assert nodes["result"].definition == later
+
+
+def test_preserves_snowflake_source_types_inside_ddl() -> None:
+    ddl = "CREATE TABLE raw.events (ts TIMESTAMP_NTZ, amount NUMBER(14,2))"
+    nodes = parse_sql(ddl + ";", dialect=Dialect.SNOWFLAKE).node_map()
+    assert nodes["raw.events"].definition == ddl

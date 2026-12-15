@@ -4,85 +4,136 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-blue.svg)](https://www.python.org/)
 
-A fast, zero-bloat table and column-level data lineage parser, CLI, and offline interactive HTML viewer (**Schema v2.1**) for **15 SQL dialects**, **Denodo VQL**, and **dbt** projects.
+Generate a searchable, self-contained lineage report from SQL, Denodo VQL or a dbt project. Share the HTML with a reviewer, export a Schema 2.1 graph as JSON, or query the graph in Python. Parsing and reporting use local files. No database connection is required.
 
-## Supported Inputs
+## Try a review
 
-- **SQL Dialects** (via `sqlglot[rs]` AST): PostgreSQL (including `pg_dump`), Snowflake, Redshift, BigQuery, DuckDB, Spark/Databricks, ClickHouse, Trino/Presto, MySQL, T-SQL / SQL Server, Oracle, SQLite, and ANSI SQL. Extracts tables, views, materialized views, CTEs, CTAS, `UPDATE`/`DELETE`/`MERGE`/`COPY INTO`, session `USE`/`SET search_path`, PK/FK constraints, column comments, and column-level lineage mappings (`direct`, `expression`, `aggregation`, `join_key`).
-- **Denodo VQL**: Tokenizing recursive-descent VQL parser extracting 4-layer architectures (`DATASOURCE`, `WRAPPER`, `BASE VIEW`, `VIEW`, `INTERFACE VIEW`, `ASSOCIATION`), `DATA_LOAD_QUERY`, `SET IMPLEMENTATION`, `SQL UNION`, `FROM FLATTEN`, nested CTEs, comma-joins, `FOLDER`, `DESCRIPTION` `source>>...<<source` links, and column lineage.
-- **dbt**: `target/manifest.json` (including Semantic Models & Metrics plus compiled SQL column lineage), full dbt project directories (`dbt_project.yml`, `models/`, CSV `seeds/` headers, `snapshots/`, YAML column schemas & exposures), and standalone `.sql` files with `{% set %}`, positional/keyword `{{ ref(...) }}`, `{{ source(...) }}`, `{{ config(...) }}`, and CTEs.
+From this checkout, install [uv](https://docs.astral.sh/uv/) and run the bundled Snowflake example.
 
-## Interactive Offline HTML Viewer
+```sh
+uv sync --locked --dev
+uv run --locked dataflow --version
+uv run --locked dataflow build examples/snowflake_medallion.sql -o lineage.html
+```
 
-Every generated HTML diagram embeds `<script id="dataflow-payload" type="application/json">` inside the **100% self-contained, zero-CDN** single-file HiDPI Canvas 2D + Compound Sugiyama viewer (`data_flow_generator/templates/viewer.html`) featuring:
+Open `lineage.html` in a browser. Press `Ctrl+K` or `⌘K` and enter `gmv_usd`. Choose the field on `gold.mv_daily_gmv` and expand **Aggregation** to inspect the target SQL. Press `Esc`, select the view, then press `I` for upstream and downstream impact.
 
-- Deterministic Compound Sugiyama layout with collapsible schema swimlane containers, `LR`/`TB` toggle, 3-tier semantic zoom, and minimap navigation
-- Interactive inline column expansion with live column-to-column Bézier trace curves (`direct`, `expression`, `aggregation`, `join_key`) and `Shift+Click` directed path tracing
-- Case-insensitive fuzzy search (`Ctrl+K`), isolated Focus Mode (`F`), fit view (`0`), and Zen mode (`Ctrl+\`)
-- 3-tab Inspector (`Overview`, searchable `Columns` with `PK`/`FK` pills, syntax-highlighted `SQL`)
-- `DROP` simulation with downstream blast-radius counts, reverse-topological `DROP` script generation, and client-side SVG, 2× HiDPI PNG, Mermaid, and Schema v2.1 JSON exports
+The [Denodo example](example/index.html) is another generated report. Download the raw HTML to run it locally. The viewer shares its interface with the [desktop and browser app](https://github.com/jkorsvik/dataflow-app). A report contains a graph and its viewer. Use the CLI or the app to parse a new source file.
+
+## Test a Windows build
+
+The **DataFlow-Python** artifact in [CI](https://github.com/jkorsvik/dataflow-generator/actions/workflows/ci.yml) contains the tested wheel and its source archive. Extract it and run these commands in PowerShell from the checkout with Python 3.12 or later. Replace the wheel path with the one you downloaded.
+
+```powershell
+py -3.12 -m venv .venv-test
+.\.venv-test\Scripts\python.exe -m pip install .\dist\data_flow_generator-1.2.0rc1-py3-none-any.whl
+.\.venv-test\Scripts\dataflow.exe --version
+.\.venv-test\Scripts\dataflow.exe inspect examples\snowflake_medallion.sql
+.\.venv-test\Scripts\dataflow.exe build examples\snowflake_medallion.sql -o review.html
+```
+
+Expect version `1.2.0rc1`, 19 objects and 20 links. The graph schema remains 2.1. Normal package installation can fetch dependencies from PyPI.
+
+## Supported inputs
+
+- **SQL** uses SQLGlot for 13 dialect choices including ANSI SQL, PostgreSQL, Snowflake, Redshift, BigQuery, DuckDB, Spark / Databricks, ClickHouse, Trino / Presto, MySQL, T-SQL, Oracle and SQLite. Coverage includes tables, views, materialized views, CTEs, CTAS, several DML forms, session context, key constraints and column mappings. Use `--dialect` if automatic detection selects the wrong parser.
+- **Denodo VQL** covers data sources, wrappers, base views, views, interfaces, associations and implementation links. Folders, descriptions and parsed expressions can provide additional evidence.
+- **dbt** accepts a `target/manifest.json`, a directory containing `dbt_project.yml`, or a SQL model. A manifest can add compiled SQL, sources, exposures, metrics and semantic models. A project scan can use seeds, snapshots, YAML and common Jinja references. Arbitrary macros and dynamic SQL may be unresolved.
+- **DataFlow graph JSON** can reload a previous export. The graph describes dependencies known to the parser when it ran.
+
+Support varies by construct and dialect. Check parser warnings and the **Lineage coverage** dialog. A mapped link has one or more recorded column relationships. It can still omit expressions. Join keys may change which rows qualify without contributing values.
 
 ## Installation
 
-Requires Python 3.12+.
+Requires Python 3.12 or later. From a checkout, use `uv run --locked dataflow` for this revision. To install a published release use `uv tool install data-flow-generator` or `uv add data-flow-generator` in a project.
+
+This checkout supports SQLGlot 26.16.3 up to, but excluding, 31. The minimum version supplies token positions needed to retain original DDL. The optional `fast` extra enables SQLGlot's compiled accelerator on supported platforms. Use `uv run --locked --extra fast dataflow inspect examples/snowflake_medallion.sql` to exercise it.
+
+## CLI usage
 
 ```sh
-uv tool install data-flow-generator
-# or in a project
-uv add data-flow-generator
-```
-
-## CLI Usage
-
-```sh
-# Generate interactive offline HTML (auto-detects SQL, VQL, or dbt)
+# Generate the report, or use the shorthand with an input path
 dataflow build path/to/schema.sql -o lineage.html --open
-
-# Shorthand
 dataflow path/to/dbt_project --focus fct_orders --depth 2
 
-# Focus only on connected objects & emit Schema v2.1 JSON
-dataflow build dump.vql --no-orphans --format json -o graph.json
+# Share a focused structural view from the bundled example
+dataflow build examples/snowflake_medallion.sql --focus gold.mv_daily_gmv --depth 2 --structure-only -o review.html
 
-# Export Mermaid flowchart
+# Capture a baseline, then compare it inside a newer HTML report
+dataflow build schema.sql --format json -o baseline.json
+dataflow build dump.vql --no-orphans --format json -o graph.json
 dataflow build schema.sql --format mermaid --direction TB -o diagram.mmd
 
-# Inspect schema summary, roots, leaves, and dependency cycles
+# Inspect objects, dependency cycles and individual fields
 dataflow inspect path/to/manifest.json
+dataflow lineage examples/snowflake_medallion.sql gold.mv_daily_gmv --upstream --depth 2
+dataflow columns examples/snowflake_medallion.sql gold.mv_daily_gmv gmv_usd
 
-# Query upstream/downstream table or column-level lineage
-dataflow lineage schema.sql mart_revenue --upstream --depth 2
-dataflow columns schema.sql mart_revenue revenue
-
-# Generate a safe reverse-topological DROP script
-dataflow drop-script schema.sql raw_orders --cascade -o drop.sql
+# Write SQL for review, without executing it
+dataflow drop-script schema.sql raw_orders -o selected.sql
+dataflow drop-script schema.sql raw_orders --include-dependents -o with_dependents.sql
 ```
+
+The CLI includes downstream dependents only with `--include-dependents`. Existing `--no-dependents` commands still work. For compatibility, the Python API defaults to `include_dependents=True`. Pass `False` for a selected-only script. Review identifiers, dependency cycles, ordering and dialect before use. Database-side `CASCADE` can affect objects outside the graph.
+
+## Sharing and interpretation
+
+HTML and JSON include the graph, source information, available SQL, object descriptions and metadata. Hiding an object in the viewer leaves it in the file. To restrict graph membership, use `--focus` with qualified IDs, `--depth`, `--no-ancestors` or `--no-descendants` when building. Check the resulting objects before sharing. A definition may refer to objects outside a focused graph.
+
+**`--structure-only`** removes source paths, definitions, descriptions, tags, folders, custom metadata and detailed warning text. Object IDs, names, types, key flags and relationships remain visible. It does not anonymize the graph. Review exported images, CSV and Mermaid separately.
+
+**Compare** reads a Graph JSON baseline and matches by object ID. Reports distinguish direct changes from possible object-level downstream effects. A renamed ID may appear as one removal and one addition. If either file is structure-only, the comparison uses structural fields on both sides. A comparison never checks row values or proves that a change is safe.
+
+**Matrix** and **Coupling** summarize groups of objects and direct connections. Select a cell or pair to inspect the associated graph. SVG and PNG capture the diagram, including any temporary selection. The CSV buttons in the reports export the matching rows.
 
 ## Python API
 
 ```python
+from pathlib import Path
+
 from data_flow_generator import (
-    parse,
     focused_subgraph,
-    trace_column_lineage,
     generate_drop_script,
+    parse,
     render_html,
+    structure_only_graph,
+    trace_column_lineage,
 )
 
-graph = parse("path/to/schema.sql")
-sub = focused_subgraph(graph, ["mart_orders"], max_depth=2)
-col_trace = trace_column_lineage(graph, "mart_orders", "revenue")
-html = render_html(sub, title="Orders Lineage", theme="dark")
-drop_sql = generate_drop_script(graph, ["raw_orders"], cascade=True)
+graph = parse("examples/snowflake_medallion.sql")
+view = "gold.mv_daily_gmv"
+subset = focused_subgraph(graph, [view], max_depth=2)
+trace = trace_column_lineage(graph, view, "gmv_usd")
+share = structure_only_graph(subset)
+Path("review.html").write_text(render_html(share, title="Daily GMV"), encoding="utf-8")
+sql = generate_drop_script(graph, [view], include_dependents=False)
 ```
 
 ## Development
 
 ```sh
-uv sync --dev
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy src/
-uv run pytest
+uv sync --locked --dev
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy src/
+uv run --locked pytest
 uv build
+uv run --locked python scripts/check_wheel.py
+uv run --locked python scripts/check_wheel.py --fast
 ```
+
+Pass `--dist dist` to test an existing distribution directory containing exactly one wheel and its matching source archive. Pass `--tag v1.2.0-rc.1` to check the candidate version. Manual workflow runs only build and test artifacts. Publishing to PyPI requires a published, stable GitHub release whose tag matches the package version and a successful Windows check.
+
+By default the wheel check builds in a temporary directory and installs with a fresh dependency resolution. It verifies the embedded viewer, Snowflake links and column mappings, a focused structure-only report and the two DROP scopes from outside the checkout. It requires network access to the configured package index or a populated cache.
+
+The source of the viewer lives in the paired app. With the two checkouts side by side, refresh the template and verify both parsers from this directory.
+
+```sh
+(cd ../dataflow-app && bun install --frozen-lockfile && bun run build:wasm && bun run build:viewer)
+cp ../dataflow-app/dist-viewer/viewer.html src/data_flow_generator/templates/viewer.html
+cp ../dataflow-app/dist-viewer/viewer.html ../dataflow-app/src-tauri/templates/viewer.html
+uv run --locked dataflow build examples/denodo_enterprise.vql -o example/index.html
+(cd ../dataflow-app && bun scripts/check-parity.ts ../dataflow-generator)
+```
+
+Rebuild the Python distribution after updating the viewer. Its embedded font and icon notices travel with the HTML.

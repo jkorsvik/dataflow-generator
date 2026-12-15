@@ -2,38 +2,74 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "test/**"]
   pull_request:
     branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    container: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache uv dependencies
-        uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
-
-      - name: Install dependencies
-        run: uv sync --dev
-
-      - name: Ruff lint & format
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+          python-version: "3.12"
+      - name: Test the locked environment
         run: |
-          uv run ruff check .
-          uv run ruff format --check .
+          uv sync --locked --dev
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+          uv run --locked mypy src/
+          uv run --locked pytest
+      - name: Check the Pages report against the embedded viewer
+        run: |
+          uv run --locked dataflow build examples/denodo_enterprise.vql -o "$RUNNER_TEMP/sample.html"
+          cmp "$RUNNER_TEMP/sample.html" example/index.html
+      - name: Build once and test the distribution outside the checkout
+        shell: bash
+        run: |
+          uv build --no-sources
+          args=(--dist dist)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          uv run --locked python scripts/check_wheel.py "${args[@]}"
+          uv run --locked python scripts/check_wheel.py --dist dist --fast
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataFlow-Python
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
 
-      - name: Typecheck with mypy
-        run: uv run mypy src/
-
-      - name: Run pytest with coverage
-        run: uv run pytest
-
-      - name: Build package
-        run: uv build
+  windows:
+    runs-on: windows-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Python
+          path: dist
+      - name: Test the Windows CLI and the exact distribution built on Linux
+        run: |
+          uv sync --locked --dev
+          uv run --locked pytest
+          uv run --locked python scripts/check_wheel.py --dist dist
+          uv run --locked python scripts/check_wheel.py --dist dist --fast

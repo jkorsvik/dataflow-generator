@@ -29,46 +29,54 @@ def _adjacency(graph: DataFlowGraph) -> tuple[dict[str, set[str]], dict[str, set
 
 
 def find_cycles(graph: DataFlowGraph) -> list[list[str]]:
-    """Detect directed cycles using Tarjan's strongly connected components algorithm."""
-    downstream, _ = _adjacency(graph)
-    index = 0
-    indices: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    stack: list[str] = []
-    on_stack: set[str] = set()
-    sccs: list[list[str]] = []
+    """Return sorted, non-trivial strongly connected components."""
+    return _cycle_groups(*_adjacency(graph))
 
-    def strongconnect(node_id: str) -> None:
-        nonlocal index
-        indices[node_id] = index
-        lowlink[node_id] = index
-        index += 1
-        stack.append(node_id)
-        on_stack.add(node_id)
 
-        for neighbor in sorted(downstream.get(node_id, ())):
-            if neighbor not in indices:
-                strongconnect(neighbor)
-                lowlink[node_id] = min(lowlink[node_id], lowlink[neighbor])
-            elif neighbor in on_stack:
-                lowlink[node_id] = min(lowlink[node_id], indices[neighbor])
+def _cycle_groups(
+    downstream: dict[str, set[str]], upstream: dict[str, set[str]]
+) -> list[list[str]]:
+    """Iterative Kosaraju traversal using the graph's two existing directions.
 
-        if lowlink[node_id] == indices[node_id]:
-            component: list[str] = []
-            while True:
-                w = stack.pop()
-                on_stack.remove(w)
-                component.append(w)
-                if w == node_id:
-                    break
-            if len(component) > 1:
-                sccs.append(sorted(component))
+    Each frame retains its remaining neighbors so a long chain never consumes
+    the Python call stack. Only the final components need sorting.
+    """
+    seen: set[str] = set()
+    finished: list[str] = []
+    for start in downstream:
+        if start in seen:
+            continue
+        seen.add(start)
+        frames = [(start, iter(downstream[start]))]
+        while frames:
+            node, neighbors = frames[-1]
+            neighbor = next(neighbors, None)
+            if neighbor is None:
+                finished.append(node)
+                frames.pop()
+            elif neighbor not in seen:
+                seen.add(neighbor)
+                frames.append((neighbor, iter(downstream[neighbor])))
 
-    for nid in sorted(downstream):
-        if nid not in indices:
-            strongconnect(nid)
+    seen.clear()
+    cycles: list[list[str]] = []
+    for start in reversed(finished):
+        if start in seen:
+            continue
+        seen.add(start)
+        pending = [start]
+        component: list[str] = []
+        while pending:
+            node = pending.pop()
+            component.append(node)
+            for source in upstream[node]:
+                if source not in seen:
+                    seen.add(source)
+                    pending.append(source)
+        if len(component) > 1:
+            cycles.append(sorted(component))
 
-    return sorted(sccs)
+    return sorted(cycles)
 
 
 def compute_stats(graph: DataFlowGraph) -> GraphStats:
@@ -110,7 +118,7 @@ def compute_stats(graph: DataFlowGraph) -> GraphStats:
         roots=roots,
         leaves=leaves,
         orphans=orphans,
-        cycles=find_cycles(graph),
+        cycles=_cycle_groups(downstream, upstream),
     )
 
 

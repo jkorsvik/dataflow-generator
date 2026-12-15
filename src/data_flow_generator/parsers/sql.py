@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 
-from sqlglot import ErrorLevel, exp
+from sqlglot import Dialect as SqlglotDialect
+from sqlglot import ErrorLevel, TokenType, exp
 from sqlglot import parse as sqlglot_parse
 
 from ..graph import compute_stats
@@ -211,12 +213,38 @@ def _split_statements_fallback(sql: str) -> list[str]:
     return stmts
 
 
+# SQLGlot renamed keyword arguments across releases. Reading only the old
+# keys still produces a valid tree but silently loses primary sources and CTEs.
+_FROM = "from_" if "from_" in exp.Select.arg_types else "from"
+_WITH = "with_" if "with_" in exp.Select.arg_types else "with"
+
+
 def _extract_table_parts(table_expr: exp.Table) -> tuple[str, str, str]:
     """Return (database, schema, name) from a sqlglot Table expression."""
     name = table_expr.name or ""
     schema = table_expr.db or ""
     database = table_expr.catalog or ""
     return database, schema, name
+
+
+def _source_ddl(stmt: exp.Expression, sql: str, stops: list[int]) -> str | None:
+    """Locate a CREATE or ALTER by its target token, even across empty statements.
+
+    The dialect tokenizer distinguishes terminating semicolons from quoted ones.
+    Fall back to SQLGlot rendering when an AST has no source position.
+    """
+    if not isinstance(stmt, (exp.Create, exp.Alter)):
+        return None
+    target = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
+    if not isinstance(target, exp.Table) or not isinstance(target.this, exp.Identifier):
+        return None
+    position = target.this.meta.get("start")
+    if not isinstance(position, int) or not 0 <= position < len(sql):
+        return None
+    index = bisect_left(stops, position)
+    start = stops[index - 1] + 1 if index else 0
+    end = stops[index] if index < len(stops) else len(sql)
+    return sql[start:end].strip() or None
 
 
 class SqlAstParser:
@@ -609,7 +637,7 @@ class SqlAstParser:
         *,
         emit_edges: bool = True,
     ) -> tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]:
-        with_expr = query_expr if isinstance(query_expr, exp.With) else query_expr.args.get("with")
+        with_expr = query_expr if isinstance(query_expr, exp.With) else query_expr.args.get(_WITH)
         local_ctes = dict(outer_ctes)
         target_node = self.nodes.get(target_id)
         target_full = target_node.full_name if target_node else target_id
@@ -733,7 +761,7 @@ class SqlAstParser:
                 sub_alias = (item.alias_or_name or f"_sub_{idx}").lower()
                 subquery_outputs[sub_alias] = (sub_cols, sub_origins)
 
-        from_clause = body_root.args.get("from")
+        from_clause = body_root.args.get(_FROM)
         if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Expression):
             _register_from_item(from_clause.this, 0)
         for j_idx, join_expr in enumerate(body_root.args.get("joins") or [], start=1):
@@ -867,15 +895,21 @@ class SqlAstParser:
     ) -> None:
         nested_scopes: list[exp.Expression] = []
 
-        def _should_prune(node: exp.Expression) -> bool:
+        def _should_prune(node: object) -> bool:
             if node is with_expr or isinstance(node, exp.With):
                 return True
-            return bool(node is not body_root and node.args.get("with") is not None)
+            return (
+                isinstance(node, exp.Expression)
+                and node is not body_root
+                and node.args.get(_WITH) is not None
+            )
 
         for node in body_root.walk(prune=_should_prune):
+            if not isinstance(node, exp.Expression):
+                continue
             if node is not body_root and (
                 (isinstance(node, exp.With) and node is not with_expr)
-                or node.args.get("with") is not None
+                or node.args.get(_WITH) is not None
             ):
                 nested_scopes.append(node)
                 continue
@@ -912,7 +946,7 @@ class SqlAstParser:
             return NodeType.TABLE
         return None
 
-    def _process_statement(self, stmt: exp.Expression) -> None:
+    def _process_statement(self, stmt: exp.Expression, source_ddl: str | None = None) -> None:
         # Track USE DATABASE / USE SCHEMA
         if isinstance(stmt, exp.Use) and isinstance(stmt.this, exp.Table):
             kind_str = str(stmt.args.get("kind") or "").upper()
@@ -954,7 +988,7 @@ class SqlAstParser:
                 name,
                 node_type,
                 is_dependency=False,
-                definition=self._safe_sql(stmt),
+                definition=source_ddl or self._safe_sql(stmt),
             )
             if not target_id:
                 return
@@ -993,7 +1027,7 @@ class SqlAstParser:
                 name,
                 NodeType.TABLE,
                 is_dependency=False,
-                definition=self._safe_sql(stmt),
+                definition=source_ddl or self._safe_sql(stmt),
             )
             if target_id:
                 self._extract_table_columns_and_fks(stmt, target_id, db, schema)
@@ -1029,7 +1063,7 @@ class SqlAstParser:
             db, schema = self._apply_session_context(db, schema)
             target_id = self._register_node(db, schema, name, NodeType.TABLE, is_dependency=False)
             if target_id:
-                for arg_name in ("from", "joins", "where"):
+                for arg_name in (_FROM, "joins", "where"):
                     arg_val = stmt.args.get(arg_name)
                     items = arg_val if isinstance(arg_val, list) else ([arg_val] if arg_val else [])
                     for item in items:
@@ -1143,10 +1177,15 @@ class SqlAstParser:
         if not SQL_KEYWORD_CHECK.search(cleaned):
             raise InvalidSQLError("Invalid SQL: no SQL DDL/query keywords found.")
 
-        statements: list[exp.Expression] = []
+        statements: list[tuple[exp.Expression, str | None]] = []
         try:
-            parsed = sqlglot_parse(cleaned, read=self.sqlglot_dialect, error_level=ErrorLevel.WARN)
-            statements = [s for s in parsed if s is not None]
+            dialect = SqlglotDialect.get_or_raise(self.sqlglot_dialect)
+            tokens = dialect.tokenize(cleaned)
+            stops = [token.start for token in tokens if token.token_type == TokenType.SEMICOLON]
+            parsed = dialect.parser(error_level=ErrorLevel.WARN).parse(tokens, cleaned)
+            statements = [
+                (s, _source_ddl(s, cleaned, stops)) for s in parsed if isinstance(s, exp.Expression)
+            ]
         except Exception as batch_err:
             self.warnings.append(f"Batch SQL parse fallback triggered: {batch_err}")
             for raw_stmt in _split_statements_fallback(cleaned):
@@ -1154,12 +1193,14 @@ class SqlAstParser:
                     parsed_one = sqlglot_parse(
                         raw_stmt, read=self.sqlglot_dialect, error_level=ErrorLevel.WARN
                     )
-                    statements.extend(s for s in parsed_one if s is not None)
+                    statements.extend(
+                        (s, None) for s in parsed_one if isinstance(s, exp.Expression)
+                    )
                 except Exception as stmt_err:
                     self.warnings.append(f"Skipped unparseable statement: {stmt_err}")
 
-        for stmt in statements:
-            self._process_statement(stmt)
+        for stmt, source_ddl in statements:
+            self._process_statement(stmt, source_ddl)
 
         graph = DataFlowGraph(
             nodes=sorted(self.nodes.values(), key=lambda n: n.id),

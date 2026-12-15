@@ -40,7 +40,8 @@ HEADER_PATTERNS: tuple[tuple[Dialect, re.Pattern[str]], ...] = (
     (
         Dialect.SNOWFLAKE,
         re.compile(
-            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?DYNAMIC\s+TABLE\b|\bWAREHOUSE\s*=", re.IGNORECASE
+            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DYNAMIC\s+TABLE|SECURE\s+VIEW)\b|\bTIMESTAMP_NTZ\b|\bWAREHOUSE\s*=",
+            re.IGNORECASE,
         ),
     ),
     (

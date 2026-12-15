@@ -108,7 +108,7 @@ class ColumnInfo:
         )
 
 
-VALID_TRANSFORMS = frozenset({"direct", "expression", "aggregation", "join_key"})
+VALID_TRANSFORMS = frozenset({"direct", "expression", "aggregation", "join_key", "unknown"})
 
 
 @dataclass(slots=True, frozen=True)
@@ -117,21 +117,24 @@ class ColumnMapping:
     target_column: str
     transform: str = "direct"
 
+    def __post_init__(self) -> None:
+        # A vendor-specific expression is not evidence of a direct value copy.
+        if self.transform not in VALID_TRANSFORMS:
+            object.__setattr__(self, "transform", "unknown")
+
     def to_dict(self) -> dict[str, str]:
         return {
             "source_column": self.source_column,
             "target_column": self.target_column,
-            "transform": self.transform if self.transform in VALID_TRANSFORMS else "direct",
+            "transform": self.transform,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ColumnMapping:
-        raw_tx = str(data.get("transform") or "direct")
-        tx = raw_tx if raw_tx in VALID_TRANSFORMS else "direct"
         return cls(
             source_column=str(data["source_column"]),
             target_column=str(data["target_column"]),
-            transform=tx,
+            transform=str(data.get("transform") or "direct"),
         )
 
 
