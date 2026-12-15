@@ -312,6 +312,43 @@ def _classify_dbt_layer(
     return "model"
 
 
+def _extract_manifest_governance_meta(item: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    raw_cfg = item.get("config")
+    cfg: dict[str, Any] = raw_cfg if isinstance(raw_cfg, dict) else {}
+
+    pkg = str(item.get("package_name") or "").strip()
+    if pkg:
+        out["package"] = pkg
+
+    grp = str(item.get("group") or cfg.get("group") or "").strip()
+    if grp:
+        out["group"] = grp
+
+    acc = str(item.get("access") or cfg.get("access") or "").strip().lower()
+    if acc:
+        out["access"] = acc
+
+    raw_meta = item.get("meta")
+    meta_obj: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_cfg_meta = cfg.get("meta")
+    cfg_meta: dict[str, Any] = raw_cfg_meta if isinstance(raw_cfg_meta, dict) else {}
+    owner_raw = meta_obj.get("owner") or cfg_meta.get("owner") or item.get("owner")
+    owner = ""
+    if isinstance(owner_raw, str):
+        owner = owner_raw.strip()
+    elif isinstance(owner_raw, dict):
+        for k in ("name", "email", "team"):
+            val = owner_raw.get(k)
+            if isinstance(val, str) and val.strip():
+                owner = val.strip()
+                break
+    if owner:
+        out["owner"] = owner
+
+    return out
+
+
 def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
     """Parse a dbt manifest.json dictionary (v10–v12) into a DataFlowGraph."""
     nodes: dict[str, Node] = {}
@@ -327,6 +364,10 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         db = str(src.get("database") or "")
         schema = str(src.get("schema") or "")
         full = ".".join(p for p in (db, schema, table_name) if p) or f"{source_name}.{table_name}"
+        src_meta: dict[str, Any] = {"layer": "source"}
+        if source_name:
+            src_meta["source_name"] = source_name
+        src_meta.update(_extract_manifest_governance_meta(src))
         nodes[uid] = Node(
             id=uid,
             label=f"{source_name}.{table_name}" if source_name else table_name,
@@ -338,9 +379,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             description=str(src.get("description") or ""),
             tags=[str(t) for t in src.get("tags") or []],
             columns=_extract_manifest_columns(src.get("columns")),
-            metadata={"source_name": source_name, "layer": "source"}
-            if source_name
-            else {"layer": "source"},
+            metadata=src_meta,
         )
 
     raw_nodes = data.get("nodes") or {}
@@ -373,6 +412,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         meta: dict[str, Any] = {"layer": layer}
         if mat:
             meta["materialized"] = mat
+        meta.update(_extract_manifest_governance_meta(item))
         nodes[uid] = Node(
             id=uid,
             label=label,
@@ -413,6 +453,8 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
                 sm_cols.append(
                     ColumnInfo(name=str(meas["name"]), data_type=str(meas.get("agg") or "measure"))
                 )
+        sm_meta: dict[str, Any] = {"layer": "semantic"}
+        sm_meta.update(_extract_manifest_governance_meta(sm))
         nodes[uid] = Node(
             id=uid,
             label=sm_name,
@@ -420,7 +462,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             type=NodeType.DBT_SEMANTIC_MODEL,
             description=str(sm.get("description") or ""),
             columns=sm_cols,
-            metadata={"layer": "semantic"},
+            metadata=sm_meta,
         )
 
     raw_metrics = data.get("metrics") or {}
@@ -429,6 +471,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             continue
         m_name = str(met.get("name") or uid)
         m_meta: dict[str, Any] = {"metric_type": str(met.get("type") or ""), "layer": "metric"}
+        m_meta.update(_extract_manifest_governance_meta(met))
         nodes[uid] = Node(
             id=uid,
             label=m_name,
@@ -448,6 +491,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             "exposure_type": str(exp_item.get("type") or ""),
             "layer": "exposure",
         }
+        e_meta.update(_extract_manifest_governance_meta(exp_item))
         nodes[uid] = Node(
             id=uid,
             label=name,

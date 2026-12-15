@@ -376,8 +376,12 @@ def test_dbt_layer_classification_and_materialized_drop(tmp_path) -> None:
         "nodes": {
             "model.bank.rv_likviditet_seg_aggr": {
                 "resource_type": "model",
+                "package_name": "bank",
                 "name": "rv_likviditet_seg_aggr",
                 "schema": "vault",
+                "group": "treasury",
+                "access": "PROTECTED",
+                "meta": {"owner": "treasury-platform"},
                 "config": {"materialized": "TABLE"},
                 "depends_on": {"nodes": []},
             },
@@ -385,6 +389,7 @@ def test_dbt_layer_classification_and_materialized_drop(tmp_path) -> None:
                 "resource_type": "model",
                 "name": "bv_customer_risk",
                 "schema": "bv",
+                "owner": {"name": "risk-core"},
                 "config": {"materialized": "incremental"},
                 "depends_on": {"nodes": ["model.bank.rv_likviditet_seg_aggr"]},
             },
@@ -426,8 +431,13 @@ def test_dbt_layer_classification_and_materialized_drop(tmp_path) -> None:
     assert nm["model.bank.rv_likviditet_seg_aggr"].metadata == {
         "materialized": "table",
         "layer": "raw_vault",
+        "package": "bank",
+        "group": "treasury",
+        "access": "protected",
+        "owner": "treasury-platform",
     }
     assert nm["model.bank.bv_customer_risk"].metadata.get("layer") == "business_vault"
+    assert nm["model.bank.bv_customer_risk"].metadata.get("owner") == "risk-core"
     assert nm["model.bank.int_positions"].metadata.get("layer") == "intermediate"
     assert nm["model.bank.dim_account"].metadata.get("layer") == "dimension"
     assert nm["model.bank.mart_liquidity"].metadata.get("layer") == "mart"
