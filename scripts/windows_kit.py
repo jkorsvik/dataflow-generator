@@ -63,6 +63,10 @@ def build(wheel: Path, dest: Path) -> str:
     with ZipFile(wheel) as distribution:
         include(distribution)
     files[SAMPLE] = (ROOT / "examples" / SAMPLE).read_bytes()
+    project = ROOT / "examples/dbt_orders"
+    for path in project.rglob("*"):
+        if path.suffix in {".sql", ".yml"} and path.is_file() and not path.is_symlink():
+            files[path.relative_to(project.parent).as_posix()] = path.read_bytes()
     files["DataFlow-LICENSE.txt"] = (ROOT / "LICENSE").read_bytes()
     files["dataflow.cmd"] = (
         b'@echo off\r\n"%~dp0runtime\\python.exe" -I -B -X utf8 -m data_flow_generator.cli %*\r\n'
@@ -83,6 +87,9 @@ def build(wheel: Path, dest: Path) -> str:
         b"Extract the entire folder. Double-click Check sample.cmd to create or replace "
         b"sample-report.html here. Expect 19 objects, 20 links and six column mappings.\r\n"
         b"Open sample-report.html and search for gmv_usd. Expand Aggregation to see the SQL.\r\n\r\n"
+        b"To trace a metric through a local dbt project, run this in PowerShell.\r\n"
+        b".\\dataflow.cmd columns dbt_orders metric.shop.weekly_sales weekly_sales\r\n"
+        b"Expect 13 steps reaching the amount and discount columns on sales.orders.\r\n\r\n"
         b"For your own file, run the following in PowerShell from this folder.\r\n"
         b'.\\dataflow.cmd build "C:\\path to\\your.sql" -o review.html\r\n'
         b".\\dataflow.cmd --help\r\n\r\n"
@@ -159,6 +166,26 @@ def check(dest: Path) -> None:
             timeout=90,
         )
         assert json.loads(report)["edges"][0]["column_lineage"][0]["source_column"] == "beløp"
+        trace = subprocess.check_output(
+            [
+                "cmd.exe",
+                "/d",
+                "/c",
+                "call",
+                "dataflow.cmd",
+                "columns",
+                "dbt_orders",
+                "metric.shop.weekly_sales",
+                "weekly_sales",
+            ],
+            cwd=cwd,
+            encoding="utf-8",
+            timeout=90,
+        )
+        assert trace.count("-->") == 13
+        for column in ("amount", "discount"):
+            assert f"source.shop.sales.orders.{column} --[direct]-->" in trace
+        print("::notice title=dbt metric::13 mappings from weekly_sales to amount and discount.")
         print(
             "::notice title=Windows CLI::Extracted hashes, UTF-16 import and Unicode column passed."
         )

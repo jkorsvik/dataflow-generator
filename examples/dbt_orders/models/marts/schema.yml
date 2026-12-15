@@ -1,0 +1,59 @@
+version: 2
+models:
+  - name: customer_orders
+    description: One row per order before and after discounts.
+    semantic_model:
+      enabled: true
+    agg_time_dimension: order_date
+    columns:
+      - name: order_id
+        entity: {type: primary, name: customer_order}
+      - name: customer_id
+        entity: {type: foreign, name: customer}
+      - name: order_date
+        dimension: {type: time}
+        granularity: day
+    metrics:
+      - name: gross_sales
+        label: Gross sales
+        type: simple
+        agg: sum
+        expr: gross_amount
+      - name: discount
+        label: Discounts
+        type: simple
+        agg: sum
+      - name: order_count
+        label: Order count
+        type: simple
+        agg: sum
+        expr: 1
+
+metrics:
+  - name: net_sales
+    label: Net sales
+    description: Gross sales minus discounts.
+    type: derived
+    expr: gross_sales - deductions
+    input_metrics:
+      - name: gross_sales
+      - name: discount
+        alias: deductions
+  - name: discount_rate
+    label: Discount rate
+    type: ratio
+    numerator: discount
+    denominator: gross_sales
+  - name: weekly_sales
+    label: Sales for the last week
+    type: cumulative
+    input_metric: net_sales
+    window: 1 week
+
+exposures:
+  - name: sales_dashboard
+    type: dashboard
+    depends_on:
+      - ref('customer_orders')
+    owner:
+      name: Reporting

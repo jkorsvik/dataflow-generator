@@ -134,6 +134,16 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     assert "gold.fct_orders.amount_usd --[aggregation]--> gold.mv_daily_gmv.gmv_usd" in trace
     assert trace.count("-->") == 6
 
+    metric = subprocess.check_output(
+        [cli, "columns", ROOT / "examples/dbt_orders", "metric.shop.weekly_sales", "weekly_sales"],
+        cwd=folder,
+        env=env,
+        encoding="utf-8",
+    )
+    for column in ("amount", "discount"):
+        assert f"source.shop.sales.orders.{column} --[direct]-->" in metric
+    assert metric.count("-->") == 13
+
     run("build", "--focus", target, "--depth", "2", "--structure-only", "-o", "review.html")
     html = (folder / "review.html").read_text(encoding="utf-8")
     raw = html.split('id="dataflow-payload" type="application/json">', 1)[1].split("</script>", 1)[

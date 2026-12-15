@@ -137,3 +137,22 @@ def test_unknown_transform_is_not_presented_as_a_value_copy() -> None:
     assert (
         ColumnMapping.from_dict({"source_column": "a", "target_column": "b"}).transform == "direct"
     )
+
+
+def test_script_preview_handles_unusual_names_and_single_line_comments() -> None:
+    graph = parse_sql("CREATE TABLE orders(id INT);", dialect=Dialect.POSTGRES)
+    node = graph.nodes[0]
+    node.id = "order\nhistory"
+    node.full_name = "reports.Sales reports"
+    for dialect, name in [
+        (Dialect.POSTGRES, 'reports."Sales reports"'),
+        (Dialect.TSQL, "reports.[Sales reports]"),
+        (Dialect.MYSQL, "reports.`Sales reports`"),
+    ]:
+        sql = generate_drop_script(graph, [node.id], dialect=dialect)
+        assert f"DROP TABLE IF EXISTS {name};" in sql
+        assert len(sql.splitlines()) == 3
+    node.full_name = "invalid;"
+    skipped = generate_drop_script(graph, [node.id])
+    assert "manual review" in skipped
+    assert all(line.startswith("-- ") for line in skipped.splitlines())

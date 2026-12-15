@@ -122,6 +122,29 @@ def render_mermaid(graph: DataFlowGraph, *, direction: str = "LR") -> str:
     return "\n".join(lines)
 
 
+def _drop_name(name: str, dialect: Dialect) -> str | None:
+    """Only emit known identifier forms. Never treat imported names as SQL."""
+    parts = []
+    for part in name.split("."):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part):
+            parts.append(part)
+        elif not re.fullmatch(r"[\w@#$ -]+", part) or part != part.strip() or "--" in part:
+            return None
+        elif dialect in {Dialect.MYSQL, Dialect.SPARK, Dialect.BIGQUERY}:
+            parts.append(f"`{part}`")
+        elif dialect == Dialect.TSQL:
+            parts.append(f"[{part}]")
+        elif dialect in {Dialect.AUTO, Dialect.DBT}:
+            return None
+        else:
+            parts.append(f'"{part}"')
+    return ".".join(parts)
+
+
+def _comment(text: str) -> str:
+    return " ".join(text.split()).replace("\0", "")
+
+
 def generate_drop_script(
     graph: DataFlowGraph,
     targets: list[str],
@@ -138,12 +161,12 @@ def generate_drop_script(
 
     lines: list[str] = [
         f"-- DataFlow DROP script ({resolved_dialect}) — reverse topological order",
-        f"-- Requested targets: {', '.join(targets)}",
+        f"-- Requested targets: {_comment(', '.join(targets))}",
     ]
     if cycle_groups:
         cycle_desc = "; ".join(" -> ".join(c) for c in cycle_groups)
         lines.append(
-            f"-- WARNING: Dependency cycles detected ({cycle_desc}). Review order manually."
+            f"-- WARNING: Dependency cycles detected ({_comment(cycle_desc)}). Review order manually."
         )
 
     if not ordered_nodes:
@@ -179,8 +202,14 @@ def generate_drop_script(
         elif node.type in {NodeType.TABLE, NodeType.DBT_SEED, NodeType.DBT_SNAPSHOT}:
             obj_kw = "TABLE"
         else:
-            lines.append(f"-- Skipped non-physical or unresolved object: {node.full_name}")
+            lines.append(
+                f"-- Skipped non-physical or unresolved object: {_comment(node.full_name)}"
+            )
             continue
-        lines.append(f"DROP {obj_kw} IF EXISTS {node.full_name}{cascade_suffix};")
+        name = _drop_name(node.full_name, resolved_dialect)
+        if name is None:
+            lines.append(f"-- Skipped identifier requiring manual review: {_comment(node.id)}")
+            continue
+        lines.append(f"DROP {obj_kw} IF EXISTS {name}{cascade_suffix};")
 
     return "\n".join(lines)

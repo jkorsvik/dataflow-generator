@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from heapq import heapify, heappop, heappush
 from typing import Any
 
 from .models import DataFlowGraph, Edge, GraphStats, Node, NodeType
@@ -459,32 +460,55 @@ def topological_order(
             downstream[edge.source].add(edge.target)
             in_degree[edge.target] += 1
 
-    queue: deque[str] = deque(sorted(nid for nid, deg in in_degree.items() if deg == 0))
+    queue = [nid for nid, deg in in_degree.items() if deg == 0]
+    heapify(queue)
     order: list[str] = []
 
     while queue:
-        current = queue.popleft()
+        current = heappop(queue)
         order.append(current)
-        for nxt in sorted(downstream[current]):
+        for nxt in downstream[current]:
             in_degree[nxt] -= 1
             if in_degree[nxt] == 0:
-                queue.append(nxt)
-                queue = deque(sorted(queue))
+                heappush(queue, nxt)
 
-    remaining = [nid for nid in sorted(node_ids) if nid not in set(order)]
+    remaining = node_ids.difference(order)
     cycle_groups: list[list[str]] = []
     if remaining:
         sub = DataFlowGraph(
-            nodes=[n for n in graph.nodes if n.id in set(remaining)],
-            edges=[
-                e for e in graph.edges if e.source in set(remaining) and e.target in set(remaining)
-            ],
+            nodes=[n for n in graph.nodes if n.id in remaining],
+            edges=[e for e in graph.edges if e.source in remaining and e.target in remaining],
             dialect=graph.dialect,
         )
         cycle_groups = find_cycles(sub)
-        order.extend(remaining)
+        order.extend(sorted(remaining))
 
     return order, cycle_groups
+
+
+def resolve_drop_targets(graph: DataFlowGraph, targets: list[str]) -> tuple[list[str], list[str]]:
+    """Never expand a shorthand target into multiple schemas by accident."""
+    ids = set(graph.node_map())
+    by_name: dict[str, set[str]] = defaultdict(set)
+    labels: dict[str, set[str]] = defaultdict(set)
+    for node in graph.nodes:
+        by_name[node.id.lower()].add(node.id)
+        by_name[node.full_name.lower()].add(node.id)
+        labels[node.label.lower()].add(node.id)
+    resolved = []
+    missing = []
+    for name in targets:
+        if name in ids:
+            resolved.append(name)
+            continue
+        matches = by_name[name.lower()] or labels[name.lower()]
+        if not matches:
+            missing.append(name)
+        elif len(matches) > 1:
+            raise ValueError(f"Ambiguous target {name}. Use an exact object ID.")
+        else:
+            resolved.extend(matches)
+    return list(dict.fromkeys(resolved)), missing
 
 
 def drop_order(
@@ -494,23 +518,33 @@ def drop_order(
     include_dependents: bool = True,
 ) -> tuple[list[Node], list[list[str]]]:
     """Return nodes ordered safely for DROP (downstream dependents BEFORE upstream targets)."""
-    resolved, _ = resolve_node_ids(graph, targets)
+    resolved, _ = resolve_drop_targets(graph, targets)
     if not resolved:
         return [], []
 
-    drop_ids: set[str] = set(resolved)
-    if include_dependents:
-        for nid in resolved:
-            drop_ids.update(descendants(graph, nid))
+    # Keep CTEs and intermediate views in the ordering graph. Removing them
+    # before sorting can put a table ahead of a view that depends on it.
+    def reachable(adj: dict[str, set[str]]) -> set[str]:
+        found = set(resolved)
+        pending = list(resolved)
+        while pending:
+            for neighbor in adj[pending.pop()]:
+                if neighbor not in found:
+                    pending.append(neighbor)
+                    found.add(neighbor)
+        return found
 
+    down, up = _adjacency(graph)
+    path_ids = reachable(down)
     explicit_set = set(resolved)
+    if not include_dependents:
+        path_ids.intersection_update(reachable(up))
     node_map = graph.node_map()
-    filtered_ids = {
-        nid
-        for nid in drop_ids
-        if nid in explicit_set or node_map[nid].type not in NON_DROPPABLE_DEFAULT_TYPES
-    }
-
-    topo, cycle_groups = topological_order(graph, subset=filtered_ids)
-    ordered_nodes = [node_map[nid] for nid in reversed(topo) if nid in node_map]
+    topo, cycle_groups = topological_order(graph, subset=path_ids)
+    ordered_nodes = [
+        node_map[nid]
+        for nid in reversed(topo)
+        if nid in explicit_set
+        or (include_dependents and node_map[nid].type not in NON_DROPPABLE_DEFAULT_TYPES)
+    ]
     return ordered_nodes, cycle_groups

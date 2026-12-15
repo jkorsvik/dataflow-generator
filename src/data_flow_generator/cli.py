@@ -14,6 +14,7 @@ from .graph import (
     apply_main_db,
     descendants,
     focused_subgraph,
+    resolve_drop_targets,
     resolve_node_ids,
     trace_column_lineage,
     without_orphans,
@@ -30,6 +31,12 @@ def _default_output_path(input_arg: str, fmt: str) -> Path:
     stem = src.stem if src.is_file() else (src.name or "dataflow")
     ext = {"html": ".html", "json": ".json", "mermaid": ".mmd"}[fmt]
     return Path.cwd() / f"{stem}_dataflow{ext}"
+
+
+def _write_output(source: str, output: Path, content: str) -> None:
+    if output.exists() and output.samefile(source):
+        raise ValueError("Choose a different output file to keep your input intact.")
+    output.write_text(content, encoding="utf-8")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -207,7 +214,7 @@ def _run_build(ns: argparse.Namespace) -> int:
     else:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    out_path.write_text(content, encoding="utf-8")
+    _write_output(input_path, out_path, content)
     print(
         f"Generated {ns.format.upper()} ({graph.stats.node_count} nodes, {graph.stats.edge_count} edges) -> {out_path.resolve()}"
     )
@@ -316,7 +323,7 @@ def _run_columns(ns: argparse.Namespace) -> int:
 
 def _run_drop_script(ns: argparse.Namespace) -> int:
     graph = parse(ns.input, dialect=ns.dialect)
-    resolved, missing = resolve_node_ids(graph, ns.nodes)
+    resolved, missing = resolve_drop_targets(graph, ns.nodes)
     if missing:
         print(f"Warning: unresolved target(s): {', '.join(missing)}", file=sys.stderr)
     if not resolved:
@@ -329,10 +336,10 @@ def _run_drop_script(ns: argparse.Namespace) -> int:
         include_dependents=ns.include_dependents,
         dialect=out_dialect,
     )
-    if ns.output:
+    if ns.output and ns.output != "-":
         out_path = Path(ns.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(script + "\n", encoding="utf-8")
+        _write_output(ns.input, out_path, script + "\n")
         print(f"Wrote DROP script -> {out_path.resolve()}")
     else:
         print(script)

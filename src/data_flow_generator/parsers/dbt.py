@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import csv
 import json
 import re
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -22,14 +24,15 @@ from ..models import (
     merge_columns,
 )
 from ..source_text import read_source
+from .dbt_metrics import annotate_metric, connect_metrics
 
 # Matches {{ ref('model') }}, {{ ref('pkg', 'model') }}, or {{ ref(name='model', package='pkg') }}
 REF_RE = re.compile(
-    r"\{\{\s*ref\s*\((.*?)\)\s*\}\}",
+    r"\{\{-?\s*ref\s*\((.*?)\)\s*-?\}\}",
     re.IGNORECASE | re.DOTALL,
 )
 SOURCE_RE = re.compile(
-    r"\{\{\s*source\s*\(\s*['\"]([a-zA-Z0-9_\-.]+)['\"]\s*,\s*['\"]([a-zA-Z0-9_\-.]+)['\"]\s*\)\s*\}\}",
+    r"\{\{-?\s*source\s*\(\s*['\"]([a-zA-Z0-9_\-.]+)['\"]\s*,\s*['\"]([a-zA-Z0-9_\-.]+)['\"]\s*\)\s*-?\}\}",
     re.IGNORECASE,
 )
 SET_VAR_RE = re.compile(
@@ -40,6 +43,9 @@ QUOTED_STR_RE = re.compile(r"['\"]([a-zA-Z0-9_\-.]+)['\"]")
 KW_ARG_RE = re.compile(r"([a-zA-Z_]+)\s*=\s*['\"]([a-zA-Z0-9_\-.]+)['\"]")
 CONFIG_MAT_RE = re.compile(r"materialized\s*=\s*['\"]([a-zA-Z0-9_]+)['\"]", re.IGNORECASE)
 CONFIG_SCHEMA_RE = re.compile(r"schema\s*=\s*['\"]([a-zA-Z0-9_]+)['\"]", re.IGNORECASE)
+CONFIG_RE = re.compile(r"\{\{-?\s*config\s*\((.*?)\)\s*-?\}\}", re.I | re.S)
+SNAPSHOT_RE = re.compile(r"\{%-?\s*snapshot\s+(\w+)\s*-?%\}", re.I)
+CONFIG_DATABASE_RE = re.compile(r"database\s*=\s*['\"]([a-zA-Z0-9_]+)['\"]", re.I)
 CONFIG_ALIAS_RE = re.compile(r"alias\s*=\s*['\"]([a-zA-Z0-9_]+)['\"]", re.IGNORECASE)
 JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
 JINJA_STMT_RE = re.compile(r"\{%.*?%\}", re.DOTALL)
@@ -48,15 +54,18 @@ JINJA_EXPR_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 
 def _parse_ref_args(args_str: str) -> tuple[str | None, str] | None:
     """Parse dbt ref() positional or keyword arguments -> (pkg, model_name)."""
+    if "(" in args_str or ")" in args_str:
+        return None
     kw = {m.group(1).lower(): m.group(2) for m in KW_ARG_RE.finditer(args_str)}
-    if "name" in kw:
-        return kw.get("package"), kw["name"]
-    pos = QUOTED_STR_RE.findall(args_str)
+    for key in ("name", "model_name", "model"):
+        if key in kw:
+            return kw.get("package") or kw.get("project"), kw[key]
+    pos = QUOTED_STR_RE.findall(KW_ARG_RE.sub("", args_str))
     if not pos:
         return None
     if len(pos) >= 2:
         return pos[0], pos[1]
-    return None, pos[0]
+    return kw.get("project") or kw.get("package"), pos[0]
 
 
 def _extract_manifest_columns(raw_cols: Any) -> list[ColumnInfo]:
@@ -85,12 +94,24 @@ def _extract_yaml_columns(raw_cols: Any) -> list[ColumnInfo]:
         if not name:
             continue
         dtype = str(item.get("data_type") or "")
-        desc = str(item.get("description") or "")
-        is_pk = any(
-            (t == "unique" or (isinstance(t, dict) and "unique" in t))
-            for t in (item.get("tests") or item.get("data_tests") or [])
+        desc = str(item.get("description") or "").strip()
+        tests = [
+            t
+            for key in ("tests", "data_tests")
+            if isinstance(item.get(key), list)
+            for t in item[key]
+        ]
+        entity = item.get("entity")
+        kind = entity.get("type") if isinstance(entity, dict) else None
+        is_pk = kind == "primary" or any(
+            t == "unique" or isinstance(t, dict) and "unique" in t for t in tests
         )
-        cols.append(ColumnInfo(name=name, data_type=dtype, is_pk=is_pk, description=desc))
+        is_fk = kind == "foreign" or any(
+            t == "relationships" or isinstance(t, dict) and "relationships" in t for t in tests
+        )
+        cols.append(
+            ColumnInfo(name=name, data_type=dtype, is_pk=is_pk, is_fk=is_fk, description=desc)
+        )
     return cols
 
 
@@ -107,13 +128,12 @@ def _expand_jinja_vars(sql: str) -> str:
         return bindings.get(inner, match.group(0))
 
     expanded = SET_VAR_RE.sub("", sql)
-    return re.sub(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}", _sub_var, expanded)
+    return re.sub(r"\{\{-?\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*-?\}\}", _sub_var, expanded)
 
 
 def _strip_jinja_preserving_refs(sql: str) -> str:
     """Replace dbt ref/source calls with synthetic table identifiers for SQL parsing."""
-    cleaned = _expand_jinja_vars(sql)
-    cleaned = JINJA_COMMENT_RE.sub("", cleaned)
+    cleaned = _expand_jinja_vars(JINJA_COMMENT_RE.sub("", sql))
 
     def _ref_sub(m: re.Match[str]) -> str:
         parsed = _parse_ref_args(m.group(1))
@@ -484,6 +504,7 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             tags=[str(t) for t in met.get("tags") or []],
             metadata=m_meta,
         )
+        annotate_metric(nodes[uid], met)
 
     raw_exposures = data.get("exposures") or {}
     for uid, exp_item in raw_exposures.items():
@@ -593,6 +614,30 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
     return graph
 
 
+def _cte_definitions(raw: str) -> dict[str, str]:
+    """Keep original SQL and Jinja text when displaying a parsed CTE."""
+    from .denodo import tokenize_vql
+
+    masked = re.sub(r"\{(?:\{.*?\}|%.*?%|#.*?#)\}", lambda m: " " * len(m[0]), raw, flags=re.S)
+    tokens = tokenize_vql(masked)
+    stack: list[int] = []
+    definitions: dict[str, str] = {}
+    for i, token in enumerate(tokens):
+        if token.is_sym("("):
+            stack.append(i)
+        elif stack and token.is_sym(")"):
+            start = stack.pop()
+            if (
+                start >= 2
+                and tokens[start - 1].is_kw("as")
+                and tokens[start - 2].kind in {"WORD", "QUOTED"}
+            ):
+                key = tokens[start - 2].lower
+                body = raw[tokens[start].pos + 1 : token.pos].strip()
+                definitions[key] = "" if key in definitions else body
+    return definitions
+
+
 def _wire_dbt_sql_dependencies(
     sql_content: str,
     model_id: str,
@@ -601,14 +646,16 @@ def _wire_dbt_sql_dependencies(
     ref_lookup: dict[str, str],
     source_lookup: dict[tuple[str, str], str],
     project_name: str,
+    warnings: list[str],
 ) -> None:
     """Parse Jinja vars, ref()/source(), CTEs, and column lineage inside a dbt model SQL body."""
     from .denodo import DenodoParser, tokenize_vql
 
-    expanded_sql = _expand_jinja_vars(sql_content)
+    expanded_sql = _expand_jinja_vars(JINJA_COMMENT_RE.sub(" ", sql_content))
 
     def ensure_ref_node(pkg: str | None, name: str) -> str:
-        if name.lower() in ref_lookup:
+        local = pkg in (None, project_name)
+        if local and name.lower() in ref_lookup:
             return ref_lookup[name.lower()]
         uid = f"model.{pkg or project_name}.{name}"
         if uid not in nodes:
@@ -621,7 +668,8 @@ def _wire_dbt_sql_dependencies(
                     "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, "", "", [], ""),
                 },
             )
-        ref_lookup[name.lower()] = uid
+        if local:
+            ref_lookup[name.lower()] = uid
         return uid
 
     def ensure_src_node(src_name: str, tbl_name: str) -> str:
@@ -641,19 +689,27 @@ def _wire_dbt_sql_dependencies(
         source_lookup[key] = uid
         return uid
 
-    # Pre-register any refs/sources referenced in this model so column propagation has upstream metadata
+    # Assign unique SQL identifiers even when different packages use the same model name.
     synth_to_uid: dict[str, str] = {}
-    for match in REF_RE.finditer(expanded_sql):
-        parsed = _parse_ref_args(match.group(1))
-        if parsed:
-            pkg, ref_name = parsed
-            uid = ensure_ref_node(pkg, ref_name)
-            synth_to_uid[f"__dbt_ref__{ref_name}"] = uid
-    for match in SOURCE_RE.finditer(expanded_sql):
-        uid = ensure_src_node(match.group(1), match.group(2))
-        synth_to_uid[f"__dbt_src__{match.group(1)}__{match.group(2)}"] = uid
 
-    stripped = _strip_jinja_preserving_refs(expanded_sql)
+    def identifier(uid: str) -> str:
+        key = f"__dbt_table_{len(synth_to_uid)}"
+        synth_to_uid[key] = uid
+        return key
+
+    def substitute_ref(match: re.Match[str]) -> str:
+        parsed = _parse_ref_args(match[1])
+        if parsed is None:
+            return match[0]
+        return identifier(ensure_ref_node(*parsed))
+
+    stripped = CONFIG_RE.sub(" ", expanded_sql)
+    stripped = REF_RE.sub(substitute_ref, stripped)
+    stripped = SOURCE_RE.sub(lambda m: identifier(ensure_src_node(m[1], m[2])), stripped)
+    stripped = JINJA_STMT_RE.sub(" ", stripped)
+    if JINJA_EXPR_RE.search(stripped):
+        warnings.append(f"{model_id}: Unexpanded dbt macros can leave gaps in field lineage.")
+        stripped = JINJA_EXPR_RE.sub(" ", stripped)
     # Remove leading comments for clean recursive query parsing
     no_comments = re.sub(r"--.*?$", "", stripped, flags=re.MULTILINE)
     no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.DOTALL)
@@ -682,19 +738,24 @@ def _wire_dbt_sql_dependencies(
     out_cols, _ = helper._parse_query_tokens(toks, model_id, "", {}, emit_edges=True)
 
     # Transfer newly created CTE nodes & edges into the dbt graph
+    definitions: dict[str, str] | None = None
     for hid, hnode in helper.nodes.items():
         if hid.startswith(f"{model_id}::cte::"):
+            if definitions is None:
+                definitions = _cte_definitions(sql_content)
+            hnode.definition = definitions.get(hnode.label.lower()) or None
+            hnode.metadata["layer"] = "cte"
             nodes[hid] = hnode
     if out_cols:
         nodes[model_id].columns = merge_columns(nodes[model_id].columns, out_cols)
 
-    any_edge_from_helper = False
+    linked_sources: set[str] = set()
     for (esrc, etgt, _ekind), cmaps in helper.edges.items():
         real_src = synth_to_uid.get(esrc, esrc)
         real_tgt = synth_to_uid.get(etgt, etgt)
         if real_src not in nodes or real_tgt not in nodes or real_src == real_tgt:
             continue
-        any_edge_from_helper = True
+        linked_sources.add(real_src)
         if nodes[real_src].type == NodeType.DBT_SOURCE:
             kind = EdgeKind.DBT_SOURCE
         elif "::cte::" in real_src:
@@ -704,15 +765,66 @@ def _wire_dbt_sql_dependencies(
         key = (real_src, real_tgt, kind)
         edges[key] = merge_column_mappings(edges.get(key, []), cmaps)
 
-    if not any_edge_from_helper:
-        for uid in synth_to_uid.values():
-            if uid != model_id:
-                kind = (
-                    EdgeKind.DBT_SOURCE
-                    if nodes[uid].type == NodeType.DBT_SOURCE
-                    else EdgeKind.DBT_REF
-                )
-                edges.setdefault((uid, model_id, kind), [])
+    # Keep an object-level fallback only for references absent from the parsed SQL.
+    for uid in set(synth_to_uid.values()) - linked_sources - {model_id}:
+        kind = EdgeKind.DBT_SOURCE if nodes[uid].type == NodeType.DBT_SOURCE else EdgeKind.DBT_REF
+        edges.setdefault((uid, model_id, kind), [])
+
+
+def _wire_project(
+    entries: dict[str, str],
+    nodes: dict[str, Node],
+    edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]],
+    refs: dict[str, str],
+    sources: dict[tuple[str, str], str],
+    project: str,
+    warnings: list[str],
+) -> None:
+    # Process upstream SELECTs before wildcard consumers, independent of filenames.
+    order: TopologicalSorter[str] = TopologicalSorter()
+    for uid, sql in entries.items():
+        text = _expand_jinja_vars(JINJA_COMMENT_RE.sub(" ", sql))
+        deps = set()
+        for match in REF_RE.finditer(CONFIG_RE.sub(" ", text)):
+            parsed = _parse_ref_args(match[1])
+            if parsed and parsed[0] in (None, project):
+                dep = refs.get(parsed[1].lower())
+                if dep in entries:
+                    deps.add(dep)
+        order.add(uid, *sorted(deps))
+    try:
+        order.prepare()
+    except CycleError:
+        warnings.append("Cyclic dbt references can leave gaps in field lineage.")
+    remaining = set(entries)
+    while remaining:
+        ready = sorted(order.get_ready())
+        for uid in ready or sorted(remaining):
+            _wire_dbt_sql_dependencies(
+                entries[uid], uid, nodes, edges, refs, sources, project, warnings
+            )
+            remaining.remove(uid)
+        if ready:
+            order.done(*ready)
+
+
+def _materialization(
+    config: dict[str, Any], project: str, relative: Path, model: dict[str, Any]
+) -> str:
+    level = config.get("models")
+    value = level.get("+materialized") if isinstance(level, dict) else None
+    for name in (project, *relative.with_suffix("").parts):
+        level = level.get(name) if isinstance(level, dict) else None
+        if isinstance(level, dict):
+            value = level.get("+materialized", value)
+    settings = model.get("config")
+    if isinstance(settings, dict):
+        value = settings.get("materialized", value)
+    return value.lower() if isinstance(value, str) and "{" not in value else ""
+
+
+def _inline_config(sql: str) -> str:
+    return " ".join(CONFIG_RE.findall(JINJA_COMMENT_RE.sub(" ", sql)))
 
 
 def parse_dbt_project(root: Path) -> DataFlowGraph:
@@ -790,9 +902,10 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
     edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}
     ref_lookup: dict[str, str] = {}
     source_lookup: dict[tuple[str, str], str] = {}
-    model_docs: dict[str, tuple[str, list[str], list[ColumnInfo]]] = {}
+    model_docs: dict[str, dict[str, Any]] = {}
     yaml_exposures: list[dict[str, Any]] = []
-    yaml_metrics: list[dict[str, Any]] = []
+    yaml_metrics: list[tuple[str | None, dict[str, Any]]] = []
+    semantic_docs: list[dict[str, Any]] = []
 
     # 1) Parse YAML files for sources, models, columns, exposures, and metrics
     for yml_path in files([*model_paths, *seed_paths, *snapshot_paths], {".yml", ".yaml"}):
@@ -811,6 +924,8 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             if not isinstance(src_group, dict):
                 continue
             src_name = str(src_group.get("name") or "")
+            if not src_name:
+                continue
             src_db = str(src_group.get("database") or "")
             src_schema = str(src_group.get("schema") or src_name)
             for tbl in src_group.get("tables") or []:
@@ -820,7 +935,8 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                 if not tbl_name:
                     continue
                 uid = f"source.{project_name}.{src_name}.{tbl_name}"
-                full = ".".join(p for p in (src_db, src_schema, tbl_name) if p)
+                identifier = str(tbl.get("identifier") or tbl_name)
+                full = ".".join(p for p in (src_db, src_schema, identifier) if p)
                 nodes[uid] = Node(
                     id=uid,
                     label=f"{src_name}.{tbl_name}",
@@ -829,7 +945,9 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                     database=src_db,
                     schema=src_schema,
                     folder=src_name,
-                    description=str(tbl.get("description") or src_group.get("description") or ""),
+                    description=str(
+                        tbl.get("description") or src_group.get("description") or ""
+                    ).strip(),
                     tags=[str(t) for t in (tbl.get("tags") or src_group.get("tags") or [])],
                     columns=_extract_yaml_columns(tbl.get("columns")),
                     metadata={"source_name": src_name, "layer": "source"},
@@ -841,11 +959,10 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                 continue
             m_name = str(model_doc.get("name") or "")
             if m_name:
-                model_docs[m_name.lower()] = (
-                    str(model_doc.get("description") or ""),
-                    [str(t) for t in model_doc.get("tags") or []],
-                    _extract_yaml_columns(model_doc.get("columns")),
-                )
+                for metric in model_doc.get("metrics") or []:
+                    if isinstance(metric, dict):
+                        yaml_metrics.append((f"model.{project_name}.{m_name}", metric))
+                model_docs[m_name.lower()] = model_doc
 
         for exp_doc in doc.get("exposures") or []:
             if isinstance(exp_doc, dict) and exp_doc.get("name"):
@@ -853,18 +970,25 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
 
         for met_doc in doc.get("metrics") or []:
             if isinstance(met_doc, dict) and met_doc.get("name"):
-                yaml_metrics.append(met_doc)
+                yaml_metrics.append((None, met_doc))
+
+        for semantic in doc.get("semantic_models") or []:
+            if isinstance(semantic, dict) and semantic.get("name"):
+                semantic_docs.append(semantic)
 
     # 2) Register seeds
     for csv_path in files(seed_paths, {".csv"}):
         seed_name = csv_path.stem
         uid = f"seed.{project_name}.{seed_name}"
-        first_line = (project_text(csv_path) or "").partition("\n")[0]
-        seed_cols = (
-            [ColumnInfo(name=c.strip()) for c in first_line.split(",") if c.strip()]
-            if first_line
-            else []
-        )
+        seed_text = project_text(csv_path)
+        if seed_text is None:
+            continue
+        try:
+            header = next(csv.reader(seed_text.splitlines(keepends=True)), [])
+        except csv.Error:
+            warnings.append(f"Could not read seed header in {csv_path.name}.")
+            header = []
+        seed_cols = [ColumnInfo(name=c.strip()) for c in header if c.strip()]
         nodes[uid] = Node(
             id=uid,
             label=seed_name,
@@ -877,31 +1001,52 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
         ref_lookup[seed_name.lower()] = uid
 
     # 3) Register models & snapshots first so ref_lookup resolves accurately
-    sql_entries: list[tuple[str, Path, NodeType, str]] = []
-    for sql_path in files(model_paths, {".sql"}):
-        name = sql_path.stem
-        uid = f"model.{project_name}.{name}"
+    sql_entries: dict[str, str] = {}
+    snapshot_files = set(files(snapshot_paths, {".sql"}))
+    for sql_path in sorted(snapshot_files.union(files(model_paths, {".sql"}))):
         sql_text = project_text(sql_path)
         if sql_text is None:
             continue
-        mat_match = CONFIG_MAT_RE.search(sql_text)
+        if not sql_text.strip():
+            warnings.append(f"{sql_path.name}: Empty dbt SQL input.")
+            continue
+        snapshot = SNAPSHOT_RE.search(sql_text)
+        is_snapshot = bool(snapshot) or sql_path in snapshot_files
+        name = snapshot[1] if snapshot else sql_path.stem
+        prefix = "snapshot" if is_snapshot else "model"
+        uid = f"{prefix}.{project_name}.{name}"
+        if uid in nodes:
+            warnings.append(f"Duplicate dbt object {uid}. Keeping the first file.")
+            continue
+        doc = {} if is_snapshot else model_docs.get(name.lower(), {})
+        inline = _inline_config(sql_text)
+        mat_match = CONFIG_MAT_RE.search(inline)
         mat = mat_match.group(1).lower() if mat_match else ""
-        schema_match = CONFIG_SCHEMA_RE.search(sql_text)
-        alias_match = CONFIG_ALIAS_RE.search(sql_text)
+        if not is_snapshot and not mat:
+            base = next(base for base in model_paths if sql_path.is_relative_to(base))
+            mat = _materialization(project_cfg, project_name, sql_path.relative_to(base), doc)
+        schema_match = CONFIG_SCHEMA_RE.search(inline)
+        database_match = CONFIG_DATABASE_RE.search(inline)
+        alias_match = CONFIG_ALIAS_RE.search(inline)
         schema = schema_match.group(1) if schema_match else ""
+        database = database_match.group(1) if database_match else ""
         alias = alias_match.group(1) if alias_match else name
         folder = str(sql_path.parent.relative_to(root)).replace("\\", "/")
-        desc, tags, yml_cols = model_docs.get(name.lower(), ("", [], []))
+        desc = str(doc.get("description") or "").strip()
+        tags = [str(t) for t in doc.get("tags") or []]
+        yml_cols = _extract_yaml_columns(doc.get("columns"))
+        kind = NodeType.DBT_SNAPSHOT if is_snapshot else NodeType.DBT_MODEL
         meta: dict[str, Any] = {
-            "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, folder, schema, tags, mat),
+            "layer": _classify_dbt_layer(kind, name, folder, schema, tags, mat),
         }
         if mat:
             meta["materialized"] = mat
         nodes[uid] = Node(
             id=uid,
             label=name,
-            full_name=f"{schema}.{alias}" if schema else alias,
-            type=NodeType.DBT_MODEL,
+            full_name=".".join(p for p in (database, schema, alias) if p),
+            type=kind,
+            database=database,
             schema=schema,
             folder=folder,
             definition=sql_text.strip(),
@@ -911,43 +1056,22 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             metadata=meta,
         )
         ref_lookup[name.lower()] = uid
-        sql_entries.append((uid, sql_path, NodeType.DBT_MODEL, sql_text))
+        sql_entries[uid] = sql_text
 
-    for sql_path in files(snapshot_paths, {".sql"}):
-        name = sql_path.stem
-        uid = f"snapshot.{project_name}.{name}"
-        sql_text = project_text(sql_path)
-        if sql_text is None:
-            continue
-        nodes[uid] = Node(
-            id=uid,
-            label=name,
-            full_name=name,
-            type=NodeType.DBT_SNAPSHOT,
-            folder=str(sql_path.parent.relative_to(root)).replace("\\", "/"),
-            definition=sql_text.strip(),
-            metadata={"layer": "snapshot"},
-        )
-        ref_lookup[name.lower()] = uid
-        sql_entries.append((uid, sql_path, NodeType.DBT_SNAPSHOT, sql_text))
-
-    # 4) Wire dependencies for all models and snapshots (topological order best-effort so SELECT * sees columns!)
-    for uid, _path, _rtype, sql_text in sql_entries:
-        _wire_dbt_sql_dependencies(
-            sql_text, uid, nodes, edges, ref_lookup, source_lookup, project_name
-        )
+    _wire_project(sql_entries, nodes, edges, ref_lookup, source_lookup, project_name, warnings)
 
     # 5) Wire YAML exposures and metrics
     def _resolve_depends_on_str(raw: str) -> str | None:
-        m_ref = re.match(r"ref\s*\(\s*['\"]([^'\"]+)['\"]", raw, re.IGNORECASE)
-        if m_ref:
-            return ref_lookup.get(m_ref.group(1).lower())
-        m_src = re.match(
-            r"source\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]", raw, re.IGNORECASE
-        )
-        if m_src:
-            return source_lookup.get((m_src.group(1).lower(), m_src.group(2).lower()))
-        return ref_lookup.get(raw.strip().lower())
+        raw = raw.strip()
+        template = raw if raw.startswith("{{") else "{{ " + raw + " }}"
+        if m_ref := REF_RE.fullmatch(template):
+            parsed = _parse_ref_args(m_ref[1])
+            if parsed and parsed[0] in (None, project_name):
+                return ref_lookup.get(parsed[1].lower())
+            return None
+        if m_src := SOURCE_RE.fullmatch(template):
+            return source_lookup.get((m_src[1].lower(), m_src[2].lower()))
+        return ref_lookup.get(raw.lower())
 
     for exp_doc in yaml_exposures:
         ename = str(exp_doc["name"])
@@ -957,7 +1081,7 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             label=ename,
             full_name=ename,
             type=NodeType.DBT_EXPOSURE,
-            description=str(exp_doc.get("description") or ""),
+            description=str(exp_doc.get("description") or "").strip(),
             tags=[str(t) for t in exp_doc.get("tags") or []],
             metadata={"layer": "exposure"},
         )
@@ -965,24 +1089,35 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
             dep_uid = _resolve_depends_on_str(str(dep_raw))
             if dep_uid and dep_uid != euid:
                 edges.setdefault((dep_uid, euid, EdgeKind.DBT_EXPOSURE), [])
+            else:
+                warnings.append(f"Exposure {ename} has an unresolved dependency {dep_raw}.")
 
-    for met_doc in yaml_metrics:
-        mname = str(met_doc["name"])
-        muid = f"metric.{project_name}.{mname}"
-        nodes[muid] = Node(
-            id=muid,
-            label=mname,
-            full_name=mname,
-            type=NodeType.DBT_METRIC,
-            description=str(met_doc.get("description") or ""),
-            tags=[str(t) for t in met_doc.get("tags") or []],
-            metadata={"layer": "metric"},
+    for sm in semantic_docs:
+        name = str(sm["name"])
+        uid = f"semantic_model.{project_name}.{name}"
+        source = _resolve_depends_on_str(str(sm.get("model") or ""))
+        nodes[uid] = Node(
+            id=uid,
+            type=NodeType.DBT_SEMANTIC_MODEL,
+            label=name,
+            full_name=name,
+            metadata={"layer": "semantic"},
+            description=str(sm.get("description") or "").strip(),
         )
-        tp = met_doc.get("type_params") or {}
-        if isinstance(tp, dict):
-            meas = tp.get("measure")
-            if isinstance(meas, str) and meas.lower() in ref_lookup:
-                edges.setdefault((ref_lookup[meas.lower()], muid, EdgeKind.DBT_REF), [])
+        mappings = []
+        for measure in sm.get("measures") or []:
+            if not isinstance(measure, dict) or not measure.get("name"):
+                continue
+            column = str(measure["name"])
+            nodes[uid].columns.append(ColumnInfo(name=column))
+            field = str(measure.get("expr", column))
+            if source and any(c.name == field for c in nodes[source].columns):
+                mappings.append(ColumnMapping(field, column, "aggregation"))
+        if source:
+            edges[source, uid, EdgeKind.DBT_REF] = mappings
+        else:
+            warnings.append(f"Semantic model {name} has an unresolved model.")
+    connect_metrics(project_name, yaml_metrics, nodes, edges, warnings)
 
     if not nodes:
         hint = f". {warnings[0]}" if warnings else ""
@@ -1009,10 +1144,13 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
     """Parse a standalone dbt SQL model file or string."""
     if not content or not content.strip():
         raise InvalidSQLError("dbt SQL content is empty.")
-    model_name = Path(source).stem if source else "dbt_model"
+    model_name = Path(source.replace("\\", "/")).stem if source else "dbt_model"
     model_id = f"model.{model_name}"
-    schema_match = CONFIG_SCHEMA_RE.search(content)
-    mat_match = CONFIG_MAT_RE.search(content)
+    inline = _inline_config(content)
+    schema_match = CONFIG_SCHEMA_RE.search(inline)
+    mat_match = CONFIG_MAT_RE.search(inline)
+    database = match[1] if (match := CONFIG_DATABASE_RE.search(inline)) else ""
+    alias = match[1] if (match := CONFIG_ALIAS_RE.search(inline)) else model_name
     mat = mat_match.group(1).lower() if mat_match else ""
     schema = schema_match.group(1) if schema_match else ""
     meta: dict[str, Any] = {
@@ -1024,7 +1162,8 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
         model_id: Node(
             id=model_id,
             label=model_name,
-            full_name=f"{schema}.{model_name}" if schema else model_name,
+            full_name=".".join(p for p in (database, schema, alias) if p),
+            database=database,
             type=NodeType.DBT_MODEL,
             schema=schema,
             definition=content.strip(),
@@ -1035,7 +1174,10 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
     ref_lookup: dict[str, str] = {model_name.lower(): model_id}
     source_lookup: dict[tuple[str, str], str] = {}
 
-    _wire_dbt_sql_dependencies(content, model_id, nodes, edges, ref_lookup, source_lookup, "dbt")
+    warnings: list[str] = []
+    _wire_dbt_sql_dependencies(
+        content, model_id, nodes, edges, ref_lookup, source_lookup, "dbt", warnings
+    )
 
     graph = DataFlowGraph(
         nodes=sorted(nodes.values(), key=lambda n: n.id),
@@ -1048,6 +1190,7 @@ def parse_dbt_sql(content: str, source: str = "") -> DataFlowGraph:
         ),
         dialect=Dialect.DBT,
         source=source,
+        warnings=warnings,
     )
     graph.stats = compute_stats(graph)
     return graph

@@ -139,3 +139,17 @@ def test_build_structure_only_keeps_links_and_omits_source(tmp_path: Path) -> No
             assert len(payload["edges"]) == 1
             assert payload["edges"][0]["column_lineage"][0]["target_column"] == "id"
             assert all(n["definition"] is None for n in payload["nodes"])
+
+
+def test_preserves_source_and_refuses_ambiguous_drop_names(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "models.sql"
+    sql = "CREATE TABLE a.total (id INT); CREATE TABLE b.total (id INT);"
+    source.write_text(sql, encoding="utf-8")
+    assert main(["build", str(source), "-o", str(source)]) == 1
+    assert main(["drop-script", str(source), "a.total", "-o", str(source)]) == 1
+    assert source.read_text(encoding="utf-8") == sql
+    assert main(["drop-script", str(source), "total"]) == 1
+    assert "Ambiguous target" in capsys.readouterr().err
+    assert main(["drop-script", str(source), "a.total", "-o", "-"]) == 0
+    preview = capsys.readouterr().out
+    assert "DROP TABLE IF EXISTS a.total;" in preview and "b.total" not in preview

@@ -70,6 +70,40 @@ SQL_KEYWORDS_SKIP = frozenset(
     }
 )
 
+EXPRESSION_KEYWORDS = frozenset(
+    [
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "and",
+        "or",
+        "not",
+        "is",
+        "in",
+        "between",
+        "like",
+        "distinct",
+        "cast",
+        "over",
+        "by",
+        "asc",
+        "desc",
+        "partition",
+        "nulls",
+        "first",
+        "last",
+        "rows",
+        "range",
+        "unbounded",
+        "preceding",
+        "following",
+        "current",
+        "row",
+    ]
+)
+
 CLAUSE_STOP_WORDS = frozenset(
     {
         "where",
@@ -974,7 +1008,7 @@ class DenodoParser:
             if (
                 len(expr_toks) == 1
                 and expr_toks[0].kind in {"WORD", "QUOTED"}
-                and expr_toks[0].lower not in SQL_KEYWORDS_SKIP
+                and (expr_toks[0].kind == "QUOTED" or expr_toks[0].lower not in SQL_KEYWORDS_SKIP)
             ):
                 src_col = expr_toks[0].value
                 col_out = out_name or src_col
@@ -1036,22 +1070,17 @@ class DenodoParser:
                             _record(out_name, sid, scol, stx)
                         t_i += 3
                         continue
-                    if tok.lower not in SQL_KEYWORDS_SKIP and tok.lower not in {
-                        "case",
-                        "when",
-                        "then",
-                        "else",
-                        "end",
-                        "and",
-                        "or",
-                        "not",
-                        "is",
-                        "in",
-                        "between",
-                        "like",
-                        "distinct",
-                        "cast",
-                    }:
+                    # Exclude CAST types and window syntax, but preserve quoted fields.
+                    is_type = (t_i > 0 and expr_toks[t_i - 1].is_kw("as")) or (
+                        t_i > 1
+                        and expr_toks[t_i - 2].is_sym(":")
+                        and expr_toks[t_i - 1].is_sym(":")
+                    )
+                    if not is_type and (
+                        tok.kind == "QUOTED"
+                        or tok.lower not in SQL_KEYWORDS_SKIP
+                        and tok.lower not in EXPRESSION_KEYWORDS
+                    ):
                         for sid, scol, stx in _resolve_col("", tok.value, tx):
                             _record(out_name, sid, scol, stx)
                 t_i += 1
