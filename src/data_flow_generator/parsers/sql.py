@@ -247,6 +247,34 @@ def _source_ddl(stmt: exp.Expression, sql: str, stops: list[int]) -> str | None:
     return sql[start:end].strip() or None
 
 
+# Rendering a type back through a dialect can change it. For example, DuckDB
+# renders VARCHAR(50) as TEXT and SQLite can render DECIMAL(14,2) as REAL.
+# Keep simple declarations at the parsed column's exact source position.
+# Require a complete type so array suffixes and time zones stay with SQLGlot.
+_SCALAR_TYPE = re.compile(
+    r"\s*(BIGINT|SMALLINT|INTEGER|INT|REAL|FLOAT|BOOLEAN|DATE|TIMESTAMP|"
+    r"DECIMAL|NUMERIC|NUMBER|VARCHAR|VARCHAR2|CHAR|TEXT|STRING)"
+    r"(?:\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?"
+    r"(?=\s*(?:[,)]|(?:CONSTRAINT|PRIMARY|REFERENCES|NOT|NULL|DEFAULT|"
+    r"UNIQUE|CHECK|GENERATED|COMMENT|COLLATE)\b))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _declared_scalar(column: exp.ColumnDef, sql: str) -> str | None:
+    if not isinstance(column.this, exp.Identifier):
+        return None
+    end = column.this.meta.get("end")
+    if not isinstance(end, int) or not 0 <= end < len(sql):
+        return None
+    match = _SCALAR_TYPE.match(sql, end + 1)
+    if not match:
+        return None
+    name, size, scale = match.groups()
+    args = ",".join(n for n in (size, scale) if n)
+    return name.upper() + (f"({args})" if args else "")
+
+
 class SqlAstParser:
     """Stateless AST-based SQL lineage parser backed by sqlglot with column-level lineage."""
 
@@ -416,6 +444,7 @@ class SqlAstParser:
         target_id: str,
         target_db: str,
         target_schema: str,
+        sql: str,
     ) -> None:
         cols: list[ColumnInfo] = []
         pk_cols: set[str] = set()
@@ -430,7 +459,8 @@ class SqlAstParser:
                         continue
                     kind_expr = item.args.get("kind")
                     data_type = (
-                        kind_expr.sql(dialect=self.sqlglot_dialect)
+                        _declared_scalar(item, sql)
+                        or kind_expr.sql(dialect=self.sqlglot_dialect, comments=False)
                         if isinstance(kind_expr, exp.Expression)
                         else ""
                     )
@@ -946,7 +976,7 @@ class SqlAstParser:
             return NodeType.TABLE
         return None
 
-    def _process_statement(self, stmt: exp.Expression, source_ddl: str | None = None) -> None:
+    def _process_statement(self, stmt: exp.Expression, source_ddl: str | None, sql: str) -> None:
         # Track USE DATABASE / USE SCHEMA
         if isinstance(stmt, exp.Use) and isinstance(stmt.this, exp.Table):
             kind_str = str(stmt.args.get("kind") or "").upper()
@@ -992,7 +1022,7 @@ class SqlAstParser:
             )
             if not target_id:
                 return
-            self._extract_table_columns_and_fks(stmt, target_id, db, schema)
+            self._extract_table_columns_and_fks(stmt, target_id, db, schema, sql)
 
             # Handle CLONE and LIKE
             clone_expr = stmt.args.get("clone")
@@ -1030,7 +1060,7 @@ class SqlAstParser:
                 definition=source_ddl or self._safe_sql(stmt),
             )
             if target_id:
-                self._extract_table_columns_and_fks(stmt, target_id, db, schema)
+                self._extract_table_columns_and_fks(stmt, target_id, db, schema, sql)
 
         elif isinstance(stmt, exp.Insert):
             target_expr = stmt.this.this if isinstance(stmt.this, exp.Schema) else stmt.this
@@ -1177,14 +1207,16 @@ class SqlAstParser:
         if not SQL_KEYWORD_CHECK.search(cleaned):
             raise InvalidSQLError("Invalid SQL: no SQL DDL/query keywords found.")
 
-        statements: list[tuple[exp.Expression, str | None]] = []
+        statements: list[tuple[exp.Expression, str | None, str]] = []
         try:
             dialect = SqlglotDialect.get_or_raise(self.sqlglot_dialect)
             tokens = dialect.tokenize(cleaned)
             stops = [token.start for token in tokens if token.token_type == TokenType.SEMICOLON]
             parsed = dialect.parser(error_level=ErrorLevel.WARN).parse(tokens, cleaned)
             statements = [
-                (s, _source_ddl(s, cleaned, stops)) for s in parsed if isinstance(s, exp.Expression)
+                (s, _source_ddl(s, cleaned, stops), cleaned)
+                for s in parsed
+                if isinstance(s, exp.Expression)
             ]
         except Exception as batch_err:
             self.warnings.append(f"Batch SQL parse fallback triggered: {batch_err}")
@@ -1194,13 +1226,13 @@ class SqlAstParser:
                         raw_stmt, read=self.sqlglot_dialect, error_level=ErrorLevel.WARN
                     )
                     statements.extend(
-                        (s, None) for s in parsed_one if isinstance(s, exp.Expression)
+                        (s, None, raw_stmt) for s in parsed_one if isinstance(s, exp.Expression)
                     )
                 except Exception as stmt_err:
                     self.warnings.append(f"Skipped unparseable statement: {stmt_err}")
 
-        for stmt, source_ddl in statements:
-            self._process_statement(stmt, source_ddl)
+        for stmt, source_ddl, sql in statements:
+            self._process_statement(stmt, source_ddl, sql)
 
         graph = DataFlowGraph(
             nodes=sorted(self.nodes.values(), key=lambda n: n.id),
