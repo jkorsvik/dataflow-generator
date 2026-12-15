@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 from pathlib import Path
@@ -22,6 +21,7 @@ from ..models import (
     merge_column_mappings,
     merge_columns,
 )
+from ..source_text import read_source
 
 # Matches {{ ref('model') }}, {{ ref('pkg', 'model') }}, or {{ ref(name='model', package='pkg') }}
 REF_RE = re.compile(
@@ -355,6 +355,9 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
     edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}
     warnings: list[str] = []
 
+    for key in ("nodes", "sources", "exposures", "metrics", "semantic_models"):
+        if key in data and not isinstance(data[key], dict):
+            raise InvalidSQLError(f"Expected an object for {key} in the dbt manifest.")
     raw_sources = data.get("sources") or {}
     for uid, src in raw_sources.items():
         if not isinstance(src, dict):
@@ -714,30 +717,77 @@ def _wire_dbt_sql_dependencies(
 
 def parse_dbt_project(root: Path) -> DataFlowGraph:
     """Parse a dbt project directory (dbt_project.yml + models/seeds/snapshots/YAML)."""
+    warnings: list[str] = []
+    root_path = root.resolve()
     manifest_candidate = root / "target" / "manifest.json"
     if manifest_candidate.is_file():
         try:
-            data = json.loads(manifest_candidate.read_text(encoding="utf-8"))
+            if not manifest_candidate.resolve().is_relative_to(root_path):
+                raise InvalidSQLError("Manifest is outside the selected project.")
+            data = json.loads(read_source(manifest_candidate))
             if isinstance(data, dict) and "nodes" in data:
                 return parse_dbt_manifest(data, source=str(root))
-        except Exception:
-            pass
+            raise InvalidSQLError("Missing dbt nodes.")
+        except (OSError, ValueError) as exc:
+            warnings.append(
+                f"Could not load target/manifest.json. Scanning project files instead. {exc}"
+            )
 
     project_cfg: dict[str, Any] = {}
     proj_file = root / "dbt_project.yml"
     if proj_file.is_file():
-        loaded = yaml.safe_load(proj_file.read_text(encoding="utf-8")) or {}
+        if not proj_file.resolve().is_relative_to(root_path):
+            raise InvalidSQLError("dbt_project.yml is outside the selected project.")
+        try:
+            loaded = yaml.safe_load(read_source(proj_file)) or {}
+        except yaml.YAMLError as exc:
+            raise InvalidSQLError(f"Could not read dbt_project.yml. {exc}") from exc
         if isinstance(loaded, dict):
             project_cfg = loaded
 
     project_name = str(project_cfg.get("name") or root.name or "dbt_project")
-    model_paths = [str(p) for p in (project_cfg.get("model-paths") or ["models"])]
-    seed_paths = [str(p) for p in (project_cfg.get("seed-paths") or ["seeds"])]
-    snapshot_paths = [str(p) for p in (project_cfg.get("snapshot-paths") or ["snapshots"])]
+
+    def project_paths(key: str, default: str) -> list[Path]:
+        paths = project_cfg.get(key, [default])
+        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+            raise InvalidSQLError(f"Expected a list of folders for {key} in dbt_project.yml.")
+        result = []
+        for item in paths:
+            resolved = (root / item).resolve()
+            if not resolved.is_relative_to(root_path):
+                warnings.append(f"Skipped {key} folder outside the selected project: {item}")
+                continue
+            candidate = root / resolved.relative_to(root_path)
+            if candidate.is_dir() and candidate not in result:
+                result.append(candidate)
+        return result
+
+    model_paths = project_paths("model-paths", "models")
+    seed_paths = project_paths("seed-paths", "seeds")
+    snapshot_paths = project_paths("snapshot-paths", "snapshots")
+
+    def files(folders: list[Path], suffixes: set[str]) -> list[Path]:
+        return sorted(
+            {
+                path
+                for base in folders
+                for path in base.rglob("*")
+                if path.suffix.lower() in suffixes
+                and not path.is_symlink()
+                and path.is_file()
+                and not {"target", "dbt_packages"}.intersection(path.relative_to(root).parts)
+            }
+        )
+
+    def project_text(path: Path) -> str | None:
+        try:
+            return read_source(path)
+        except (OSError, InvalidSQLError) as exc:
+            warnings.append(f"{path.relative_to(root)}: {exc}")
+            return None
 
     nodes: dict[str, Node] = {}
     edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}
-    warnings: list[str] = []
     ref_lookup: dict[str, str] = {}
     source_lookup: dict[tuple[str, str], str] = {}
     model_docs: dict[str, tuple[str, list[str], list[ColumnInfo]]] = {}
@@ -745,154 +795,141 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
     yaml_metrics: list[dict[str, Any]] = []
 
     # 1) Parse YAML files for sources, models, columns, exposures, and metrics
-    for rel_dir in [*model_paths, *seed_paths, *snapshot_paths]:
-        base = root / rel_dir
-        if not base.is_dir():
+    for yml_path in files([*model_paths, *seed_paths, *snapshot_paths], {".yml", ".yaml"}):
+        raw = project_text(yml_path)
+        if raw is None:
             continue
-        for yml_path in list(base.rglob("*.yml")) + list(base.rglob("*.yaml")):
-            try:
-                doc = yaml.safe_load(yml_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                warnings.append(f"Failed to parse YAML {yml_path}: {exc}")
+        try:
+            doc = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            warnings.append(f"Failed to parse YAML {yml_path}: {exc}")
+            continue
+        if not isinstance(doc, dict):
+            continue
+
+        for src_group in doc.get("sources") or []:
+            if not isinstance(src_group, dict):
                 continue
-            if not isinstance(doc, dict):
+            src_name = str(src_group.get("name") or "")
+            src_db = str(src_group.get("database") or "")
+            src_schema = str(src_group.get("schema") or src_name)
+            for tbl in src_group.get("tables") or []:
+                if not isinstance(tbl, dict):
+                    continue
+                tbl_name = str(tbl.get("name") or "")
+                if not tbl_name:
+                    continue
+                uid = f"source.{project_name}.{src_name}.{tbl_name}"
+                full = ".".join(p for p in (src_db, src_schema, tbl_name) if p)
+                nodes[uid] = Node(
+                    id=uid,
+                    label=f"{src_name}.{tbl_name}",
+                    full_name=full or f"{src_name}.{tbl_name}",
+                    type=NodeType.DBT_SOURCE,
+                    database=src_db,
+                    schema=src_schema,
+                    folder=src_name,
+                    description=str(tbl.get("description") or src_group.get("description") or ""),
+                    tags=[str(t) for t in (tbl.get("tags") or src_group.get("tags") or [])],
+                    columns=_extract_yaml_columns(tbl.get("columns")),
+                    metadata={"source_name": src_name, "layer": "source"},
+                )
+                source_lookup[(src_name.lower(), tbl_name.lower())] = uid
+
+        for model_doc in doc.get("models") or []:
+            if not isinstance(model_doc, dict):
                 continue
+            m_name = str(model_doc.get("name") or "")
+            if m_name:
+                model_docs[m_name.lower()] = (
+                    str(model_doc.get("description") or ""),
+                    [str(t) for t in model_doc.get("tags") or []],
+                    _extract_yaml_columns(model_doc.get("columns")),
+                )
 
-            for src_group in doc.get("sources") or []:
-                if not isinstance(src_group, dict):
-                    continue
-                src_name = str(src_group.get("name") or "")
-                src_db = str(src_group.get("database") or "")
-                src_schema = str(src_group.get("schema") or src_name)
-                for tbl in src_group.get("tables") or []:
-                    if not isinstance(tbl, dict):
-                        continue
-                    tbl_name = str(tbl.get("name") or "")
-                    if not tbl_name:
-                        continue
-                    uid = f"source.{project_name}.{src_name}.{tbl_name}"
-                    full = ".".join(p for p in (src_db, src_schema, tbl_name) if p)
-                    nodes[uid] = Node(
-                        id=uid,
-                        label=f"{src_name}.{tbl_name}",
-                        full_name=full or f"{src_name}.{tbl_name}",
-                        type=NodeType.DBT_SOURCE,
-                        database=src_db,
-                        schema=src_schema,
-                        folder=src_name,
-                        description=str(
-                            tbl.get("description") or src_group.get("description") or ""
-                        ),
-                        tags=[str(t) for t in (tbl.get("tags") or src_group.get("tags") or [])],
-                        columns=_extract_yaml_columns(tbl.get("columns")),
-                        metadata={"source_name": src_name, "layer": "source"},
-                    )
-                    source_lookup[(src_name.lower(), tbl_name.lower())] = uid
+        for exp_doc in doc.get("exposures") or []:
+            if isinstance(exp_doc, dict) and exp_doc.get("name"):
+                yaml_exposures.append(exp_doc)
 
-            for model_doc in doc.get("models") or []:
-                if not isinstance(model_doc, dict):
-                    continue
-                m_name = str(model_doc.get("name") or "")
-                if m_name:
-                    model_docs[m_name.lower()] = (
-                        str(model_doc.get("description") or ""),
-                        [str(t) for t in model_doc.get("tags") or []],
-                        _extract_yaml_columns(model_doc.get("columns")),
-                    )
-
-            for exp_doc in doc.get("exposures") or []:
-                if isinstance(exp_doc, dict) and exp_doc.get("name"):
-                    yaml_exposures.append(exp_doc)
-
-            for met_doc in doc.get("metrics") or []:
-                if isinstance(met_doc, dict) and met_doc.get("name"):
-                    yaml_metrics.append(met_doc)
+        for met_doc in doc.get("metrics") or []:
+            if isinstance(met_doc, dict) and met_doc.get("name"):
+                yaml_metrics.append(met_doc)
 
     # 2) Register seeds
-    for rel_dir in seed_paths:
-        base = root / rel_dir
-        if not base.is_dir():
-            continue
-        for csv_path in base.rglob("*.csv"):
-            seed_name = csv_path.stem
-            uid = f"seed.{project_name}.{seed_name}"
-            first_line = ""
-            with contextlib.suppress(IndexError, OSError):
-                first_line = csv_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-            seed_cols = (
-                [ColumnInfo(name=c.strip()) for c in first_line.split(",") if c.strip()]
-                if first_line
-                else []
-            )
-            nodes[uid] = Node(
-                id=uid,
-                label=seed_name,
-                full_name=seed_name,
-                type=NodeType.DBT_SEED,
-                folder=str(csv_path.parent.relative_to(root)).replace("\\", "/"),
-                columns=seed_cols,
-                metadata={"layer": "seed"},
-            )
-            ref_lookup[seed_name.lower()] = uid
+    for csv_path in files(seed_paths, {".csv"}):
+        seed_name = csv_path.stem
+        uid = f"seed.{project_name}.{seed_name}"
+        first_line = (project_text(csv_path) or "").partition("\n")[0]
+        seed_cols = (
+            [ColumnInfo(name=c.strip()) for c in first_line.split(",") if c.strip()]
+            if first_line
+            else []
+        )
+        nodes[uid] = Node(
+            id=uid,
+            label=seed_name,
+            full_name=seed_name,
+            type=NodeType.DBT_SEED,
+            folder=str(csv_path.parent.relative_to(root)).replace("\\", "/"),
+            columns=seed_cols,
+            metadata={"layer": "seed"},
+        )
+        ref_lookup[seed_name.lower()] = uid
 
     # 3) Register models & snapshots first so ref_lookup resolves accurately
     sql_entries: list[tuple[str, Path, NodeType, str]] = []
-    for rel_dir in model_paths:
-        base = root / rel_dir
-        if not base.is_dir():
+    for sql_path in files(model_paths, {".sql"}):
+        name = sql_path.stem
+        uid = f"model.{project_name}.{name}"
+        sql_text = project_text(sql_path)
+        if sql_text is None:
             continue
-        for sql_path in sorted(base.rglob("*.sql")):
-            name = sql_path.stem
-            uid = f"model.{project_name}.{name}"
-            sql_text = sql_path.read_text(encoding="utf-8", errors="ignore")
-            mat_match = CONFIG_MAT_RE.search(sql_text)
-            mat = mat_match.group(1).lower() if mat_match else ""
-            schema_match = CONFIG_SCHEMA_RE.search(sql_text)
-            alias_match = CONFIG_ALIAS_RE.search(sql_text)
-            schema = schema_match.group(1) if schema_match else ""
-            alias = alias_match.group(1) if alias_match else name
-            folder = str(sql_path.parent.relative_to(root)).replace("\\", "/")
-            desc, tags, yml_cols = model_docs.get(name.lower(), ("", [], []))
-            meta: dict[str, Any] = {
-                "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, folder, schema, tags, mat),
-            }
-            if mat:
-                meta["materialized"] = mat
-            nodes[uid] = Node(
-                id=uid,
-                label=name,
-                full_name=f"{schema}.{alias}" if schema else alias,
-                type=NodeType.DBT_MODEL,
-                schema=schema,
-                folder=folder,
-                definition=sql_text.strip(),
-                description=desc,
-                tags=tags,
-                columns=yml_cols,
-                metadata=meta,
-            )
-            ref_lookup[name.lower()] = uid
-            sql_entries.append((uid, sql_path, NodeType.DBT_MODEL, sql_text))
+        mat_match = CONFIG_MAT_RE.search(sql_text)
+        mat = mat_match.group(1).lower() if mat_match else ""
+        schema_match = CONFIG_SCHEMA_RE.search(sql_text)
+        alias_match = CONFIG_ALIAS_RE.search(sql_text)
+        schema = schema_match.group(1) if schema_match else ""
+        alias = alias_match.group(1) if alias_match else name
+        folder = str(sql_path.parent.relative_to(root)).replace("\\", "/")
+        desc, tags, yml_cols = model_docs.get(name.lower(), ("", [], []))
+        meta: dict[str, Any] = {
+            "layer": _classify_dbt_layer(NodeType.DBT_MODEL, name, folder, schema, tags, mat),
+        }
+        if mat:
+            meta["materialized"] = mat
+        nodes[uid] = Node(
+            id=uid,
+            label=name,
+            full_name=f"{schema}.{alias}" if schema else alias,
+            type=NodeType.DBT_MODEL,
+            schema=schema,
+            folder=folder,
+            definition=sql_text.strip(),
+            description=desc,
+            tags=tags,
+            columns=yml_cols,
+            metadata=meta,
+        )
+        ref_lookup[name.lower()] = uid
+        sql_entries.append((uid, sql_path, NodeType.DBT_MODEL, sql_text))
 
-    for rel_dir in snapshot_paths:
-        base = root / rel_dir
-        if not base.is_dir():
+    for sql_path in files(snapshot_paths, {".sql"}):
+        name = sql_path.stem
+        uid = f"snapshot.{project_name}.{name}"
+        sql_text = project_text(sql_path)
+        if sql_text is None:
             continue
-        for sql_path in sorted(base.rglob("*.sql")):
-            name = sql_path.stem
-            uid = f"snapshot.{project_name}.{name}"
-            sql_text = sql_path.read_text(encoding="utf-8", errors="ignore")
-            nodes[uid] = Node(
-                id=uid,
-                label=name,
-                full_name=name,
-                type=NodeType.DBT_SNAPSHOT,
-                folder=str(sql_path.parent.relative_to(root)).replace("\\", "/"),
-                definition=sql_text.strip(),
-                metadata={"layer": "snapshot"},
-            )
-            ref_lookup[name.lower()] = uid
-            sql_entries.append((uid, sql_path, NodeType.DBT_SNAPSHOT, sql_text))
+        nodes[uid] = Node(
+            id=uid,
+            label=name,
+            full_name=name,
+            type=NodeType.DBT_SNAPSHOT,
+            folder=str(sql_path.parent.relative_to(root)).replace("\\", "/"),
+            definition=sql_text.strip(),
+            metadata={"layer": "snapshot"},
+        )
+        ref_lookup[name.lower()] = uid
+        sql_entries.append((uid, sql_path, NodeType.DBT_SNAPSHOT, sql_text))
 
     # 4) Wire dependencies for all models and snapshots (topological order best-effort so SELECT * sees columns!)
     for uid, _path, _rtype, sql_text in sql_entries:
@@ -948,7 +985,8 @@ def parse_dbt_project(root: Path) -> DataFlowGraph:
                 edges.setdefault((ref_lookup[meas.lower()], muid, EdgeKind.DBT_REF), [])
 
     if not nodes:
-        raise InvalidSQLError(f"No dbt models, sources, seeds, or snapshots found in {root}")
+        hint = f". {warnings[0]}" if warnings else ""
+        raise InvalidSQLError(f"No dbt models, sources, seeds, or snapshots found in {root}{hint}")
 
     graph = DataFlowGraph(
         nodes=sorted(nodes.values(), key=lambda n: n.id),

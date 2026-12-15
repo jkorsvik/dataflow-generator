@@ -18,7 +18,7 @@ from .graph import (
     trace_column_lineage,
     without_orphans,
 )
-from .models import DataFlowGraph, Dialect, InvalidSQLError
+from .models import DataFlowGraph, Dialect
 from .parsers import parse
 
 DIALECT_CHOICES = [d.value for d in Dialect]
@@ -354,7 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_columns(ns)
         if ns.command == "drop-script":
             return _run_drop_script(ns)
-    except (FileNotFoundError, NotADirectoryError, InvalidSQLError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

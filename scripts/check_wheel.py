@@ -25,7 +25,20 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     if tag is not None and tag != f"v{label}":
         raise SystemExit(f"Tag {tag} does not match v{label}")
     if dist is None:
-        subprocess.run(["uv", "build", "--no-sources", "--out-dir", folder], cwd=ROOT, check=True)
+        subprocess.run(
+            [
+                "uv",
+                "build",
+                "--no-sources",
+                "--build-constraints",
+                "scripts/build-constraints.txt",
+                "--require-build-hashes",
+                "--out-dir",
+                folder,
+            ],
+            cwd=ROOT,
+            check=True,
+        )
         dist = folder
     (wheel,) = dist.glob("*.whl")
     (sdist,) = dist.glob("*.tar.gz")
@@ -38,6 +51,7 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     with ZipFile(wheel) as package:
         assert package.testzip() is None
         assert package.read(viewer) == template
+        assert "data_flow_generator/py.typed" in package.namelist()
     with tarfile.open(sdist, "r:gz") as source:
         member = source.extractfile(f"{stem}/src/{viewer}")
         assert member is not None and member.read() == template
@@ -72,6 +86,17 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     ).strip()
     assert installed == f"dataflow {version}"
     subprocess.run(["uv", "pip", "check", "--python", python], cwd=folder, env=env, check=True)
+    if fast:
+        subprocess.run(
+            [
+                python,
+                "-c",
+                "from importlib.metadata import version; print('sqlglotc', version('sqlglotc'))",
+            ],
+            cwd=folder,
+            env=env,
+            check=True,
+        )
 
     def run(command: str, *options: str) -> str:
         return subprocess.run(
@@ -88,6 +113,22 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     assert graph["dialect"] == "snowflake"
     assert (len(graph["nodes"]), len(graph["edges"])) == (19, 20)
     assert all(edge["column_lineage"] for edge in graph["edges"])
+    sql = folder / "Årsrapport.sql"
+    sql.write_text(
+        "-- Microsoft SQL Server\nCREATE TABLE orders([beløp] INT);\n"
+        "CREATE VIEW totals AS SELECT [beløp] FROM orders;",
+        encoding="utf-16",
+    )
+    decoded = json.loads(
+        subprocess.check_output(
+            [cli, "build", sql, "--format", "json", "-o", "-"],
+            cwd=folder,
+            env=env,
+            encoding="utf-8",
+        )
+    )
+    assert decoded["dialect"] == "tsql"
+    assert decoded["edges"][0]["column_lineage"][0]["source_column"] == "beløp"
     target = "gold.mv_daily_gmv"
     trace = run("columns", target, "gmv_usd")
     assert "gold.fct_orders.amount_usd --[aggregation]--> gold.mv_daily_gmv.gmv_usd" in trace
@@ -119,6 +160,10 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     assert "rpt_executive_kpis" not in selected
     assert "rpt_executive_kpis" in (folder / "broader.sql").read_text(encoding="utf-8")
     print(f"Installed {wheel.name}{extra} passed the Snowflake checks.")
+    print(
+        f"::notice title=Installed wheel::Python {sys.version.split()[0]} on {sys.platform}, "
+        f"fast={fast}. UTF-16, Snowflake trace, structure-only report and DROP scopes passed."
+    )
 
 
 if __name__ == "__main__":

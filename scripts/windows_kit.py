@@ -86,6 +86,7 @@ def build(wheel: Path, dest: Path) -> str:
         b"For your own file, run the following in PowerShell from this folder.\r\n"
         b'.\\dataflow.cmd build "C:\\path to\\your.sql" -o review.html\r\n'
         b".\\dataflow.cmd --help\r\n\r\n"
+        b"Save SQL Server scripts as UTF-8 or UTF-16 with a byte order mark.\r\n\r\n"
         b"The kit uses its own Python 3.13.17 interpreter, the locked PyYAML and SQLGlot wheels "
         b"and the tested DataFlow wheel. No system installation or internet access is needed. "
         b"Full reports contain SQL and metadata. Use --structure-only to omit them. "
@@ -117,6 +118,9 @@ def check(dest: Path) -> None:
         with ZipFile(dest) as archive:
             archive.extractall(temp)
         cwd = Path(temp) / "DataFlow-Generator"
+        for line in (cwd / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+            checksum, name = line.split("  ", 1)
+            assert hashlib.sha256((cwd / name).read_bytes()).hexdigest() == checksum, name
         result = subprocess.check_output(
             ["cmd.exe", "/d", "/c", "call", "Check sample.cmd", "--ci"],
             cwd=cwd,
@@ -130,6 +134,34 @@ def check(dest: Path) -> None:
             html.split('id="dataflow-payload" type="application/json">')[1].split("</script>")[0]
         )["graph"]
         assert len(graph["nodes"]) == 19 and len(graph["edges"]) == 20
+        script = cwd / "Årsrapport.sql"
+        script.write_text(
+            "-- Microsoft SQL Server\nCREATE TABLE orders([beløp] INT);\n"
+            "CREATE VIEW totals AS SELECT [beløp] FROM orders;",
+            encoding="utf-16",
+        )
+        report = subprocess.check_output(
+            [
+                "cmd.exe",
+                "/d",
+                "/c",
+                "call",
+                "dataflow.cmd",
+                "build",
+                script.name,
+                "--format",
+                "json",
+                "-o",
+                "-",
+            ],
+            cwd=cwd,
+            encoding="utf-8",
+            timeout=90,
+        )
+        assert json.loads(report)["edges"][0]["column_lineage"][0]["source_column"] == "beløp"
+        print(
+            "::notice title=Windows CLI::Extracted hashes, UTF-16 import and Unicode column passed."
+        )
         print("Extracted Windows CLI passed the Snowflake trace and report checks.")
 
 

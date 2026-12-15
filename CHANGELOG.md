@@ -2,8 +2,9 @@
 
 ## 1.2.0rc1
 
-- Add `dataflow --version` and test the built wheel with both dependency options on Linux and Windows. Manual CI runs produce downloadable packages. Stable publication uses the same tested files.
-
+- Add `dataflow --version` and test the wheel on Linux, Windows and macOS with both dependency options. Verify the source archive by rebuilding the wheel. The Windows kit includes an offline Python interpreter.
+- Read UTF-8 and byte-order-marked UTF-16 files. Report skipped files and malformed graph links. Recompute counts and cycles when opening snapshots.
+- Respect dbt project folders, keep scans inside the selected project and warn when falling back from a damaged manifest.
 - The offline viewer adds column search, transformation evidence, impact reports, snapshot comparison and CSV exports. It works without a server.
 - `dataflow build --structure-only` and `structure_only_graph` omit definitions, source paths and descriptive metadata. Identifiers and relationships remain visible.
 - **CLI behavior change** · `drop-script` lists the requested targets by default. Use `--include-dependents` for downstream objects. The Python function retains its previous default.

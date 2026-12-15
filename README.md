@@ -38,6 +38,8 @@ Expect version `1.2.0rc1`, 19 objects and 20 links. The graph schema remains 2.1
 
 ## Supported inputs
 
+Save text as UTF-8 or UTF-16 with a byte order mark. This includes SQL Server scripts saved as Unicode in Windows. In a folder scan, use `dataflow inspect` to review skipped files. The dbt scanner follows configured model, seed and snapshot paths inside the selected project. If a compiled manifest cannot be parsed it reports a warning and tries the source files.
+
 - **SQL** uses SQLGlot for 13 dialect choices including ANSI SQL, PostgreSQL, Snowflake, Redshift, BigQuery, DuckDB, Spark / Databricks, ClickHouse, Trino / Presto, MySQL, T-SQL, Oracle and SQLite. Coverage includes tables, views, materialized views, CTEs, CTAS, several DML forms, session context, key constraints and column mappings. Use `--dialect` if automatic detection selects the wrong parser.
 - **Denodo VQL** covers data sources, wrappers, base views, views, interfaces, associations and implementation links. Folders, descriptions and parsed expressions can provide additional evidence.
 - **dbt** accepts a `target/manifest.json`, a directory containing `dbt_project.yml`, or a SQL model. A manifest can add compiled SQL, sources, exposures, metrics and semantic models. A project scan can use seeds, snapshots, YAML and common Jinja references. Arbitrary macros and dynamic SQL may be unresolved.
@@ -119,14 +121,16 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked mypy src/
 uv run --locked pytest
-uv build
+uv build --no-sources --build-constraints scripts/build-constraints.txt --require-build-hashes
 uv run --locked python scripts/check_wheel.py
 uv run --locked python scripts/check_wheel.py --fast
 # Build the Windows x64 ZIP. The script also tests it when run on Windows.
 uv run --locked python scripts/windows_kit.py
 ```
 
-Pass `--dist dist` to test an existing distribution directory containing exactly one wheel and its matching source archive. Pass `--tag v1.2.0-rc.1` to check the candidate version. Manual workflow runs only build and test artifacts. Publishing to PyPI requires a published, stable GitHub release whose tag matches the package version and a successful Windows check.
+Pass `--dist dist` to test a distribution directory containing one wheel and its source archive. Pass `--tag v1.2.0-rc.1` to check the candidate version. CI rebuilds the wheel from the source archive and compares the bytes. It installs that wheel on Linux, Windows and both Apple silicon and Intel Macs across Python 3.12–3.15. The build constraints pin Hatchling and its dependencies for uv 0.13.9. To refresh them, run `printf 'hatchling>=1.25\n' | uv pip compile - --universal --python-version 3.12 --generate-hashes --no-header -o scripts/build-constraints.txt` and review the changes.
+
+Manual package workflows only build and test artifacts. PyPI publication requires a published, stable GitHub release whose tag matches the package version and all platform checks to pass.
 
 By default the wheel check builds in a temporary directory and installs with a fresh dependency resolution. It verifies the embedded viewer, Snowflake links and column mappings, a focused structure-only report and the two DROP scopes from outside the checkout. It requires network access to the configured package index or a populated cache.
 
