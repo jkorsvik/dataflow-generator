@@ -22,6 +22,8 @@ The [Denodo example](example/index.html) is another generated report. Download t
 
 ## Test a Windows build
 
+For a self-contained x64 test, extract **DataFlow-Generator-Windows-x64.zip** and double-click **Check sample.cmd**. It creates or replaces `sample-report.html` in the extracted folder. Open that file in a browser. For another source, use `.\dataflow.cmd build "C:\path to\schema.sql" -o review.html` in PowerShell. The kit bundles Python 3.13.17 from the Python Software Foundation's NuGet distribution, the locked PyYAML and SQLGlot wheels and the tested application package. Remove the extracted folder to remove the kit.
+
 The **DataFlow-Python** artifact in [CI](https://github.com/jkorsvik/dataflow-generator/actions/workflows/ci.yml) contains the tested wheel and its source archive. Extract it and run these commands in PowerShell from the checkout with Python 3.12 or later. Replace the wheel path with the one you downloaded.
 
 ```powershell
@@ -120,6 +122,8 @@ uv run --locked pytest
 uv build
 uv run --locked python scripts/check_wheel.py
 uv run --locked python scripts/check_wheel.py --fast
+# Build the Windows x64 ZIP. The script also tests it when run on Windows.
+uv run --locked python scripts/windows_kit.py
 ```
 
 Pass `--dist dist` to test an existing distribution directory containing exactly one wheel and its matching source archive. Pass `--tag v1.2.0-rc.1` to check the candidate version. Manual workflow runs only build and test artifacts. Publishing to PyPI requires a published, stable GitHub release whose tag matches the package version and a successful Windows check.

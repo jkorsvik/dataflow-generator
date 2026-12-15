@@ -76,3 +76,10 @@ jobs:
           uv run --locked pytest
           uv run --locked python scripts/check_wheel.py --dist dist
           uv run --locked python scripts/check_wheel.py --dist dist --fast
+      - name: Verify a standalone Windows CLI with the bundled interpreter
+        run: uv run --locked python scripts/windows_kit.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/DataFlow-Generator-Windows-x64.zip
+          archive: false
+          if-no-files-found: error
