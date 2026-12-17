@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import count
 
 from ..graph import compute_stats
 from ..models import (
@@ -21,12 +19,12 @@ from ..models import (
     merge_columns,
 )
 from .projection import (
+    WILDCARD_WARNING,
     Field,
     Origin,
+    ProjectionContext,
     Relation,
     Scope,
-    group_mappings,
-    query_result,
     rename,
     table_fields,
     union,
@@ -379,9 +377,10 @@ def _clean_ident(raw: str) -> str:
 class DenodoParser:
     """Stateless tokenizing recursive-descent parser for Denodo VQL dumps."""
 
-    def __init__(self, source: str = "", *, query_numbers: Iterator[int] | None = None) -> None:
+    def __init__(self, source: str = "", *, context: ProjectionContext | None = None) -> None:
         self.source = source
-        self.query_numbers = query_numbers if query_numbers is not None else count(1)
+        self.context = context if context is not None else ProjectionContext()
+        self._finish = context is None
         self.nodes: dict[str, Node] = {}
         self.edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}
         self.id_lookup: dict[str, str] = {}
@@ -535,7 +534,9 @@ class DenodoParser:
         fields = self._project_query(tokens, target_id, target_db, outer_ctes)
         if declared:
             fields = rename(fields, [c.name for c in declared], self.warnings.append)
-        columns, groups = group_mappings(fields)
+        if any(f.name == "*" for f in fields):
+            self.warnings.append(f"{target_id}: {WILDCARD_WARNING}")
+        columns, groups = self.context.collect(target_id, fields)
         for src_id, maps in groups.items():
             self._add_edge(src_id, target_id, EdgeKind.DEPENDENCY, maps)
         return columns
@@ -792,7 +793,7 @@ class DenodoParser:
                         aliases = _parse_vql_columns(tokens[cur_pos + 1 : end])
                         fields = rename(fields, [col.name for col in aliases], self.warnings.append)
                         cur_pos = end + 1
-            scope.sources.append(Relation(names, fields, src_id))
+            scope.sources.append(Relation(names, fields, self.nodes.get(src_id)))
             return cur_pos
 
         i = _register_source_item(0)
@@ -987,7 +988,7 @@ class DenodoParser:
         if tokens[0].upper in {"SELECT", "WITH"} or (
             tokens[0].is_kw("SQL") and n > 1 and tokens[1].upper in {"SELECT", "WITH"}
         ):
-            result = query_result(next(self.query_numbers), raw_stmt)
+            result = self.context.result(raw_stmt)
             self.nodes[result.id] = result
             result.columns = self._parse_query_tokens(tokens, result.id, self.current_db, {})
             return
@@ -1331,12 +1332,12 @@ class DenodoParser:
             source=self.source,
             warnings=list(dict.fromkeys(self.warnings)),
         )
+        if self._finish:
+            self.context.finish(graph)
         graph.stats = compute_stats(graph)
         return graph
 
 
-def parse_denodo(
-    content: str, source: str = "", *, query_numbers: Iterator[int] | None = None
-) -> DataFlowGraph:
+def parse_denodo(content: str, source: str = "") -> DataFlowGraph:
     """Parse Denodo VQL content into a DataFlowGraph using a recursive-descent parser."""
-    return DenodoParser(source=source, query_numbers=query_numbers).parse(content)
+    return DenodoParser(source=source).parse(content)

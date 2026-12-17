@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Iterator
-from itertools import count
 
 from sqlglot import Dialect as SqlglotDialect
 from sqlglot import ErrorLevel, TokenType, exp
@@ -25,7 +23,7 @@ from ..models import (
     merge_column_mappings,
     merge_columns,
 )
-from .projection import query_result
+from .projection import ProjectionContext
 from .sql_lineage import QueryLineage
 
 SQLGLOT_DIALECT_MAP: dict[Dialect, str | None] = {
@@ -312,10 +310,11 @@ class SqlAstParser:
         dialect: Dialect = Dialect.POSTGRES,
         source: str = "",
         *,
-        query_numbers: Iterator[int] | None = None,
+        context: ProjectionContext | None = None,
     ) -> None:
         self.dialect = dialect
-        self.query_numbers = query_numbers if query_numbers is not None else count(1)
+        self.context = context if context is not None else ProjectionContext()
+        self._finish = context is None
         self.source = source
         self.sqlglot_dialect = SQLGLOT_DIALECT_MAP.get(dialect)
         self.nodes: dict[str, Node] = {}
@@ -672,7 +671,7 @@ class SqlAstParser:
                     db, schema, name, NodeType.TABLE, definition=definition
                 )
             else:
-                result = query_result(next(self.query_numbers), definition)
+                result = self.context.result(definition)
                 target_id = result.id
                 self.nodes[target_id] = result
             if target_id:
@@ -870,6 +869,8 @@ class SqlAstParser:
             source=self.source,
             warnings=list(dict.fromkeys(self.warnings)),
         )
+        if self._finish:
+            self.context.finish(graph)
         graph.stats = compute_stats(graph)
         return graph
 
@@ -878,8 +879,6 @@ def parse_sql_ast(
     content: str,
     dialect: Dialect = Dialect.POSTGRES,
     source: str = "",
-    *,
-    query_numbers: Iterator[int] | None = None,
 ) -> DataFlowGraph:
     """Parse multi-dialect SQL content into a DataFlowGraph using sqlglot AST."""
-    return SqlAstParser(dialect=dialect, source=source, query_numbers=query_numbers).parse(content)
+    return SqlAstParser(dialect=dialect, source=source).parse(content)

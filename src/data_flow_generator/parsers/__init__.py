@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from itertools import count
 from pathlib import Path
 
 from ..dialect import detect_dialect, is_dbt_document
 from ..models import DataFlowGraph, Dialect, InvalidSQLError
 from ..source_text import read_source
 from .dbt import parse_dbt_manifest, parse_dbt_project, parse_dbt_sql
-from .denodo import parse_denodo
+from .denodo import DenodoParser, parse_denodo
+from .projection import ProjectionContext
 from .snapshots import parse_snapshot
-from .sql import parse_sql_ast
+from .sql import SqlAstParser, parse_sql_ast
 
 SUPPORTED_DIR_EXTENSIONS = frozenset(
     {".sql", ".vql", ".ddl", ".psql", ".pgdump", ".tsql", ".ora", ".bq", ".hql", ".ch"}
@@ -35,11 +34,11 @@ def parse_sql(
     source_name: str = "",
 ) -> DataFlowGraph:
     """Parse raw SQL, Denodo VQL, dbt SQL, or JSON content into a DataFlowGraph."""
-    return _parse_document(sql, dialect, source_name, count(1))
+    return _parse_document(sql, dialect, source_name, None)
 
 
 def _parse_document(
-    sql: str, dialect: Dialect | str | None, source_name: str, query_numbers: Iterator[int]
+    sql: str, dialect: Dialect | str | None, source_name: str, context: ProjectionContext | None
 ) -> DataFlowGraph:
     sql = sql.removeprefix("\ufeff")
     if not sql or not sql.strip():
@@ -70,12 +69,10 @@ def _parse_document(
         resolved_dialect = detect_dialect(source_name or None, sql)
 
     if resolved_dialect == Dialect.DENODO:
-        return parse_denodo(sql, source=source_name, query_numbers=query_numbers)
+        return DenodoParser(source_name, context=context).parse(sql)
     if resolved_dialect == Dialect.DBT:
         return parse_dbt_sql(sql, source=source_name)
-    return parse_sql_ast(
-        sql, dialect=resolved_dialect, source=source_name, query_numbers=query_numbers
-    )
+    return SqlAstParser(resolved_dialect, source_name, context=context).parse(sql)
 
 
 def parse_file(
@@ -120,16 +117,17 @@ def parse_directory(
 
     merged: DataFlowGraph | None = None
     skipped: list[str] = []
-    query_numbers = count(1)
+    context = ProjectionContext()
     for f in files:
         try:
-            g = _parse_document(read_source(f), resolved_dialect, str(f), query_numbers)
+            g = _parse_document(read_source(f), resolved_dialect, str(f), context)
             merged = g if merged is None else merged.merge(g)
         except (InvalidSQLError, OSError) as exc:
             skipped.append(f"{f.relative_to(dir_path)}: {exc}")
 
     if merged is None:
         raise InvalidSQLError(f"No valid SQL/VQL statements parsed from {dir_path}. {skipped[0]}")
+    context.finish(merged)
     merged.warnings.extend(skipped)
     merged.source = str(dir_path)
     return merged

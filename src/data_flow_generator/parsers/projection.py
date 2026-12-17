@@ -7,24 +7,22 @@ boundary (view, CTE or write target) and resolve positional names there.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
-from ..models import ColumnInfo, ColumnMapping, Node
+from ..models import (
+    ColumnInfo,
+    ColumnMapping,
+    DataFlowGraph,
+    EdgeKind,
+    Node,
+    NodeType,
+    merge_column_mappings,
+)
 
-
-def query_result(number: int, definition: str) -> Node:
-    """Represent a standalone SELECT without declaring a physical table or view."""
-    label = f"Query {number}"
-    return Node(
-        id=f"query::{number}",
-        label=label,
-        full_name=label,
-        definition=definition,
-        metadata={"query_result": True},
-    )
+WILDCARD_WARNING = "Cannot fully expand * without source columns."
 
 
 class Origin(NamedTuple):
@@ -56,11 +54,14 @@ def union(
     left: list[Field], right: list[Field], warn: Callable[[str], None], *, by_name: bool = False
 ) -> list[Field]:
     """Combine corresponding fields without introducing the right-hand aliases."""
+    if any(f.name == "*" for f in (*left, *right)):
+        warn("UNION branch widths could not be aligned. Check wildcard expansion.")
+        return [Field("*") if f.name == "*" else f for f in left]
     if by_name:
         peers = {f.name.lower(): f for f in right}
         pairs = [(f, peers.pop(f.name.lower(), Field(""))) for f in left]
         extra = list(peers.values())
-    elif len(left) != len(right) or any(f.name == "*" for f in (*left, *right)):
+    elif len(left) != len(right):
         warn("UNION branch widths could not be aligned. Check wildcard expansion.")
         return left
     else:
@@ -69,17 +70,111 @@ def union(
     return [replace(a, inputs=tuple(dict.fromkeys(a.inputs + b.inputs))) for a, b in pairs] + extra
 
 
-def group_mappings(fields: list[Field]) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]]:
-    """Group the final projection by source, retaining output order."""
-    columns: list[ColumnInfo] = []
-    groups: dict[str, list[ColumnMapping]] = defaultdict(list)
-    for value in fields:
-        if not value.name or value.name == "*":
-            continue
-        columns.append(ColumnInfo(value.name, value.data_type))
-        for src in value.inputs:
-            groups[src.node].append(ColumnMapping(src.column, value.name, src.transform))
-    return columns, groups
+@dataclass(slots=True)
+class ProjectionContext:
+    """Number query results across files and remember unexpanded, unmodified stars."""
+
+    query_count: int = 0
+    stars: dict[str, str] = field(default_factory=dict)
+
+    def result(self, definition: str) -> Node:
+        """Represent a standalone SELECT without declaring a physical table or view."""
+        self.query_count += 1
+        label = f"Query {self.query_count}"
+        return Node(
+            id=f"query::{self.query_count}",
+            label=label,
+            full_name=label,
+            definition=definition,
+            metadata={"query_result": True},
+        )
+
+    def collect(
+        self, target: str, fields: list[Field]
+    ) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]]:
+        """Group final mappings by source and remember pass-throughs for a second pass."""
+        if len(fields) == 1 and fields[0].name == "*" and len(fields[0].inputs) == 1:
+            parent = fields[0].inputs[0].node
+            if parent != target:
+                self.stars[target] = parent
+        else:
+            self.stars.pop(target, None)
+        columns: list[ColumnInfo] = []
+        groups: dict[str, list[ColumnMapping]] = defaultdict(list)
+        for value in fields:
+            if not value.name or value.name == "*":
+                continue
+            columns.append(ColumnInfo(value.name, value.data_type))
+            for src in value.inputs:
+                groups[src.node].append(ColumnMapping(src.column, value.name, src.transform))
+        return columns, groups
+
+    def resolve(
+        self, nodes: dict[str, Node], edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]]
+    ) -> set[str]:
+        """Propagate complete schemas forward and named uses backward through SELECT *.
+
+        Only walk a single explicit pass-through, never arbitrary table dependencies.
+        The queue and per-field visited set also handle cycles and long view chains.
+        """
+        if not self.stars:
+            return set()
+        parents = {
+            child: parent
+            for child, parent in self.stars.items()
+            if (parent, child, EdgeKind.DEPENDENCY) in edges and not nodes[child].columns
+        }
+        children: dict[str, list[str]] = defaultdict(list)
+        for child, parent in parents.items():
+            children[parent].append(child)
+
+        # A schema may be declared later in a dump or a separate file.
+        complete: set[str] = set()
+        forward = deque(parent for parent in children if nodes[parent].columns)
+        while forward:
+            parent = forward.popleft()
+            for child in children[parent]:
+                if child not in complete:
+                    nodes[child].columns = [
+                        ColumnInfo(c.name, c.data_type) for c in nodes[parent].columns
+                    ]
+                    complete.add(child)
+                    forward.append(child)
+
+        # With no declared schema, only claim fields requested by consumers.
+        pending = deque(
+            (source, m.source_column)
+            for (source, _, kind), mappings in edges.items()
+            if source in parents and kind == EdgeKind.DEPENDENCY
+            for m in mappings
+        )
+        seen: set[tuple[str, str]] = set()
+        while pending:
+            child, name = pending.popleft()
+            key = child, name.lower()
+            if child in complete or key in seen:
+                continue
+            seen.add(key)
+            nodes[child].columns.append(ColumnInfo(name))
+            parent = parents[child]
+            if parent in parents:
+                pending.append((parent, name))
+
+        for child, parent in parents.items():
+            existing = edges[(parent, child, EdgeKind.DEPENDENCY)]
+            inferred = [ColumnMapping(c.name, c.name, "direct") for c in nodes[child].columns]
+            existing[:] = merge_column_mappings(existing, inferred)
+        return complete
+
+    def finish(self, graph: DataFlowGraph) -> None:
+        if not self.stars:
+            return
+        complete = self.resolve(
+            graph.node_map(), {(e.source, e.target, e.kind): e.column_lineage for e in graph.edges}
+        )
+        if complete:
+            resolved = {f"{node}: {WILDCARD_WARNING}" for node in complete}
+            graph.warnings[:] = [w for w in graph.warnings if w not in resolved]
 
 
 def table_fields(node: Node) -> list[Field]:
@@ -90,7 +185,7 @@ def table_fields(node: Node) -> list[Field]:
 class Relation:
     names: set[str]
     fields: list[Field]
-    node: str = ""
+    table: Node | None = None
     element: Field | None = None
     index: dict[str, list[Field]] = field(init=False)
 
@@ -99,6 +194,15 @@ class Relation:
         for value in self.fields:
             if value.name:
                 self.index[value.name.lower()].append(value)
+
+    @property
+    def open_schema(self) -> bool:
+        # The documented dbt columns can be a subset of the actual schema.
+        return self.table is not None and (
+            not self.fields
+            or self.table.type
+            in {NodeType.DBT_MODEL, NodeType.DBT_SOURCE, NodeType.DBT_SEED, NodeType.DBT_SNAPSHOT}
+        )
 
     def origins(self, column: str) -> tuple[Origin, ...] | None:
         matches = self.index.get(column.lower())
@@ -109,8 +213,8 @@ class Relation:
             return self.element.inputs
         # A missing schema is common for an external table. Never invent a
         # base-table field for a constant or a missing derived-table output.
-        if self.node and not self.fields:
-            return (Origin(self.node, column),)
+        if self.table and self.open_schema:
+            return (Origin(self.table.id, column),)
         wildcards = self.index.get("*", [])
         if len(wildcards) > 1:
             return None
@@ -135,7 +239,7 @@ class Scope:
         else:
             matches = [s for s in self.sources if key in s.index]
             if not matches:
-                matches = [s for s in self.sources if (s.node and not s.fields) or "*" in s.index]
+                matches = [s for s in self.sources if s.open_schema or "*" in s.index]
         if len(matches) > 1:
             return None
         if matches:
@@ -149,8 +253,8 @@ class Scope:
         for source in self.sources:
             if table and table.lower() not in source.names:
                 continue
-            if not source.fields and source.node:
-                fields.append(Field("*", (Origin(source.node, "*"),)))
+            if not source.fields and source.table:
+                fields.append(Field("*", (Origin(source.table.id, "*"),)))
             fields.extend(
                 value for value in source.fields if table or value.name.lower() not in self.using
             )

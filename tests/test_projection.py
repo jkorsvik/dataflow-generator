@@ -374,3 +374,182 @@ def test_revenue_example_matches_sqlite() -> None:
             if change:
                 conn.execute(change)
             assert conn.execute("SELECT * FROM daily_revenue").fetchall() == [("2026-06-01", total)]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "denodo", "dbt", "manifest"])
+def test_unexpanded_stars_forward_only_fields_named_by_consumer(dialect: str) -> None:
+    query = (
+        "WITH p AS (SELECT * FROM orders), t AS (SELECT * FROM p) SELECT amount - tax AS net FROM t"
+    )
+    if dialect == "dbt":
+        model = query.replace("FROM orders", "FROM {{ ref('orders') }}")
+        graph, target = parse_dbt_sql(model, "answer.sql"), "model.answer"
+    elif dialect == "manifest":
+        graph = parse_dbt_manifest(
+            {
+                "nodes": {
+                    "model.shop.orders": {"resource_type": "model", "name": "orders"},
+                    "model.shop.answer": {
+                        "resource_type": "model",
+                        "name": "answer",
+                        "raw_code": query.replace("FROM orders", "FROM {{ ref('orders') }}"),
+                        "depends_on": {"nodes": ["model.shop.orders"]},
+                    },
+                }
+            }
+        )
+        target = "model.shop.answer"
+    else:
+        target = "answer"
+        graph = parse_sql("CREATE VIEW answer AS " + query, dialect=dialect)
+    _assert_output(graph, target, {"orders"}, {"net": "orders.amount orders.tax"})
+    for node in graph.nodes:
+        if "::cte::" in node.id:
+            assert {c.name for c in node.columns} == {"amount", "tax"}
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "denodo"])
+def test_wildcard_uses_later_declarations_across_files(tmp_path: Path, dialect: str) -> None:
+    (tmp_path / "a.sql").write_text(
+        "CREATE VIEW answer AS SELECT * FROM intermediate;", encoding="utf-8"
+    )
+    (tmp_path / "b.sql").write_text(
+        "CREATE VIEW intermediate AS SELECT * FROM orders;", encoding="utf-8"
+    )
+    (tmp_path / "c.sql").write_text(
+        "CREATE TABLE orders (id INT PRIMARY KEY, amount INT);", encoding="utf-8"
+    )
+    graph = parse_directory(tmp_path, dialect=dialect)
+    assert not graph.warnings
+    columns = graph.node_map()["answer"].columns
+    assert [(c.name, c.data_type.lower(), c.is_pk) for c in columns] == [
+        ("id", "int", False),
+        ("amount", "int", False),
+    ]
+    assert set(map(tuple, trace_column_lineage(graph, "answer", "amount")["nodes"])) == {
+        ("answer", "amount"),
+        ("intermediate", "amount"),
+        ("orders", "amount"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("dialect", "query"),
+    [
+        ("postgres", "SELECT * FROM orders JOIN backlog ON orders.id=backlog.key_id"),
+        ("bigquery", "SELECT * EXCEPT (tax) FROM orders"),
+        ("postgres", "SELECT * FROM orders UNION ALL SELECT * FROM backlog"),
+    ],
+)
+def test_unknown_star_does_not_guess_sources_or_excluded_fields(dialect: str, query: str) -> None:
+    graph = parse_sql(
+        f"CREATE VIEW answer AS WITH p AS ({query}) SELECT tax FROM p", dialect=dialect
+    )
+    assert any("expand *" in w for w in graph.warnings)
+    assert not any(e.column_lineage for e in graph.edges if e.source in {"orders", "backlog"})
+
+
+def test_compiled_manifest_binds_source_identifier_and_model_alias() -> None:
+    data = {
+        "metadata": {"adapter_type": "duckdb", "project_name": "shop"},
+        "sources": {
+            "source.shop.store.orders": {
+                "name": "orders",
+                "identifier": "receipts",
+                "source_name": "store",
+                "database": "catalog",
+                "schema": "main",
+                "resource_type": "source",
+                "columns": {k: {"name": k} for k in ("id", "gross_cents", "discount_cents")},
+            }
+        },
+        "nodes": {
+            "model.shop.stg_orders": {
+                "name": "stg_orders",
+                "alias": "sales_fact",
+                "schema": "finance",
+                "database": "catalog",
+                "resource_type": "model",
+                "depends_on": {"nodes": ["source.shop.store.orders"]},
+                "raw_code": "select {{ net_value('gross_cents','discount_cents') }} as net_sales from {{ source('store','orders') }}",
+                "compiled_code": 'with src as (select * from "catalog"."main"."receipts") '
+                "select round((gross_cents - discount_cents) / 100.0, 2) as net_sales from src",
+            },
+            "model.shop.finance": {
+                "name": "finance",
+                "resource_type": "model",
+                "depends_on": {"nodes": ["model.shop.stg_orders"]},
+                "compiled_sql": 'select sum(net_sales) as total_sales from "catalog"."finance"."sales_fact"',
+            },
+        },
+    }
+    graph = parse_dbt_manifest(data)
+    assert not graph.warnings
+    trace = trace_column_lineage(graph, "model.shop.finance", "total_sales")
+    assert set(map(tuple, trace["nodes"])) == {
+        ("model.shop.finance", "total_sales"),
+        ("model.shop.stg_orders", "net_sales"),
+        ("source.shop.store.orders", "gross_cents"),
+        ("source.shop.store.orders", "discount_cents"),
+    }
+    assert {edge["transform"] for edge in trace["edges"]} == {"expression", "aggregation"}
+
+
+def test_compiled_manifest_does_not_guess_between_identically_named_relations() -> None:
+    nodes = {
+        f"model.shop.{schema}": {
+            "resource_type": "model",
+            "name": schema,
+            "schema": schema,
+            "alias": "orders",
+        }
+        for schema in ("west", "east")
+    }
+    target = "model.shop.answer"
+    nodes[target] = {
+        "resource_type": "model",
+        "name": "answer",
+        "depends_on": {"nodes": list(nodes)},
+        "compiled_code": "SELECT tax FROM orders",
+    }
+    graph = parse_dbt_manifest({"nodes": nodes})
+    assert len(graph.edges) == 2 and all(not e.column_lineage for e in graph.edges)
+    assert any("uniquely bind" in w for w in graph.warnings)
+    nodes[target]["compiled_code"] = "SELECT tax FROM east.orders"
+    graph = parse_dbt_manifest({"nodes": nodes})
+    assert not graph.warnings
+    assert {e.source for e in graph.edges if e.column_lineage} == {"model.shop.east"}
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_dbt_manifest_handles_partial_docs_and_reverse_dependency_order(compiled: bool) -> None:
+    first, second, last = ("model.shop." + k for k in ("orders", "clean", "report"))
+
+    def model(name: str, dep: str, query: str) -> dict:
+        return {
+            "name": name,
+            "resource_type": "model",
+            "depends_on": {"nodes": [dep]},
+            "raw_code": query + " FROM {{ ref('" + dep.split(".")[-1] + "') }}",
+            "compiled_code": (query + " FROM " + dep.split(".")[-1]) if compiled else None,
+        }
+
+    graph = parse_dbt_manifest(
+        {
+            "nodes": {
+                last: model("report", second, "SELECT *"),
+                second: model("clean", first, "SELECT amount AS price"),
+                first: {
+                    "name": "orders",
+                    "resource_type": "model",
+                    "columns": {"id": {"name": "id"}},
+                },
+            }
+        }
+    )
+    assert [c.name for c in graph.node_map()[last].columns] == ["price"]
+    assert set(map(tuple, trace_column_lineage(graph, last, "price")["nodes"])) == {
+        (last, "price"),
+        (second, "price"),
+        (first, "amount"),
+    }

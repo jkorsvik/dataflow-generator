@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
@@ -164,7 +165,6 @@ def _map_dbt_resource_type(resource_type: str) -> NodeType:
 
 def _extract_sql_column_lineage_for_dbt(
     sql_body: str,
-    target_id: str,
     nodes: dict[str, Node],
     synth_to_uid: dict[str, str],
 ) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]]:
@@ -199,46 +199,89 @@ def _extract_sql_column_lineage_for_dbt(
     toks = tokenize_vql(sql_body)
     out_cols = helper._parse_query_tokens(toks, target_alias, "", {})
 
-    # Collapse CTE mappings transitively to upstream manifest nodes
-    upstream_mappings: dict[str, list[ColumnMapping]] = {}
+    helper.context.resolve(helper.nodes, helper.edges)
 
-    def _trace_to_real(
-        nid: str, cname: str, tx: str, visited: set[tuple[str, str]]
-    ) -> list[tuple[str, str, str]]:
-        if (nid, cname.lower()) in visited:
-            return []
-        visited.add((nid, cname.lower()))
-        if nid in synth_to_uid:
-            return [(synth_to_uid[nid], cname, tx)]
-        if "::cte::" in nid:
-            # Find edges targeting this CTE inside helper.edges
-            acc: list[tuple[str, str, str]] = []
-            for (esrc, etgt, _ekind), cmap_list in helper.edges.items():
-                if etgt == nid:
-                    for m in cmap_list:
-                        if m.target_column.lower() == cname.lower():
-                            next_tx = tx if tx != "direct" else m.transform
-                            acc.extend(_trace_to_real(esrc, m.source_column, next_tx, visited))
-            return acc
-        return []
+    return out_cols, _collapse_manifest_columns(target_alias, out_cols, helper.edges, synth_to_uid)
 
-    for (src_id, dst_id, _), mappings in helper.edges.items():
-        if dst_id != target_alias:
-            continue
+
+def _collapse_manifest_columns(
+    target: str,
+    columns: list[ColumnInfo],
+    edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]],
+    external: dict[str, str],
+) -> dict[str, list[ColumnMapping]]:
+    """Follow internal CTEs without materializing them in the manifest graph."""
+    incoming: dict[tuple[str, str], list[tuple[str, ColumnMapping]]] = defaultdict(list)
+    for (src, dst, _), mappings in edges.items():
         for mapping in mappings:
-            for real_uid, real_col, final_tx in _trace_to_real(
-                src_id, mapping.source_column, mapping.transform, set()
-            ):
-                upstream_mappings.setdefault(real_uid, []).append(
-                    ColumnMapping(
-                        source_column=real_col,
-                        target_column=mapping.target_column,
-                        transform=final_tx,
-                    )
-                )
+            incoming[dst, mapping.target_column.lower()].append((src, mapping))
+    result: dict[str, list[ColumnMapping]] = defaultdict(list)
+    for column in columns:
+        pending = [(target, column.name, "direct")]
+        seen: set[tuple[str, str, str]] = set()
+        while pending:
+            node, name, tx = pending.pop()
+            key = node, name.lower(), tx
+            if key in seen:
+                continue
+            seen.add(key)
+            if node in external:
+                result[external[node]].append(ColumnMapping(name, column.name, tx))
+                continue
+            for src, mapping in incoming[node, name.lower()]:
+                transform = mapping.transform if tx == "direct" else tx
+                pending.append((src, mapping.source_column, transform))
+    return {uid: merge_column_mappings([], maps) for uid, maps in result.items()}
 
-    deduped = {uid: merge_column_mappings([], maps) for uid, maps in upstream_mappings.items()}
-    return out_cols, deduped
+
+def _compiled_manifest_columns(
+    sql: str,
+    adapter: str,
+    dependencies: dict[str, dict[str, Any]],
+    nodes: dict[str, Node],
+) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]] | None:
+    """Use expanded SQL only when its physical relations bind to declared dependencies."""
+    from .sql import SQLGLOT_DIALECT_MAP, SqlAstParser
+
+    dialects = {d.value: d for d in SQLGLOT_DIALECT_MAP}
+    dialects.update(databricks=Dialect.SPARK, sqlserver=Dialect.TSQL, athena=Dialect.TRINO)
+    parser = SqlAstParser(dialects.get(adapter, Dialect.ANSI))
+    aliases: dict[str, set[str]] = defaultdict(set)
+    external: dict[str, str] = {}
+    for uid, item in dependencies.items():
+        source = nodes[uid]
+        name = item.get("identifier") or item.get("alias") or item.get("name")
+        if not name:
+            continue
+        parts = [str(k).lower() for k in (source.database, source.schema, name) if k]
+        # A bare name is safe only if no other dependency can claim it.
+        for i in range(len(parts)):
+            aliases[".".join(parts[i:])].add(uid)
+        parser.nodes[uid] = Node(
+            id=uid,
+            label=source.label,
+            full_name=source.full_name,
+            type=source.type,
+            columns=list(source.columns),
+        )
+        external[uid] = uid
+    parser.id_lookup = {k: next(iter(v)) for k, v in aliases.items() if len(v) == 1}
+    try:
+        graph = parser.parse(sql)
+    except InvalidSQLError:
+        return None
+    results = [n for n in graph.nodes if n.metadata.get("query_result")]
+    if len(results) != 1 or not graph.edges:
+        return None
+    if any(
+        e.source not in external and parser.nodes[e.source].type != NodeType.CTE
+        for e in graph.edges
+    ):
+        return None
+    result = results[0]
+    return result.columns, _collapse_manifest_columns(
+        result.id, result.columns, parser.edges, external
+    )
 
 
 _DBT_LAYER_TOKEN_RULES: tuple[tuple[frozenset[str], str], ...] = (
@@ -427,7 +470,12 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             "/".join(str(x) for x in fqn[1:-1]) if isinstance(fqn, list) and len(fqn) > 2 else ""
         )
         full = ".".join(p for p in (db, schema, name) if p) or name
-        code = item.get("raw_code") or item.get("compiled_code") or item.get("raw_sql")
+        code = (
+            item.get("raw_code")
+            or item.get("compiled_code")
+            or item.get("raw_sql")
+            or item.get("compiled_sql")
+        )
         config = item.get("config") or {}
         mat = (
             str(config.get("materialized") or "").strip().lower()
@@ -551,6 +599,9 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             edges.setdefault((dep_uid, uid, kind), [])
 
     # Enrich manifest models with SQL-extracted column definitions & column lineage
+    metadata = data.get("metadata")
+    adapter = str(metadata.get("adapter_type") or "").lower() if isinstance(metadata, dict) else ""
+
     name_to_uid: dict[str, str] = {}
     source_pair_to_uid: dict[tuple[str, str], str] = {}
     for uid, item in raw_sources.items():
@@ -562,10 +613,24 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
         if isinstance(item, dict) and uid in nodes:
             name_to_uid[str(item.get("name") or uid).lower()] = uid
 
-    for uid, item in raw_nodes.items():
-        if uid not in nodes or not isinstance(item, dict):
-            continue
-        code = item.get("raw_code") or item.get("raw_sql") or item.get("compiled_code")
+    # Resolve upstream projections before SELECT * consumers, regardless of JSON order.
+    order: TopologicalSorter[str] = TopologicalSorter()
+    for uid in raw_nodes:
+        if uid in nodes:
+            order.add(uid)
+    for src, dst, _kind in edges:
+        if src in raw_nodes and dst in raw_nodes:
+            order.add(dst, src)
+    try:
+        ordered = list(order.static_order())
+    except CycleError:
+        warnings.append("Cyclic dbt manifest dependencies. Wildcard lineage may be incomplete.")
+        ordered = [uid for uid in raw_nodes if uid in nodes]
+
+    for uid in ordered:
+        item = raw_nodes[uid]
+        compiled = item.get("compiled_code") or item.get("compiled_sql")
+        code = item.get("raw_code") or item.get("raw_sql") or compiled
         if not code:
             continue
         stripped = _strip_jinja_preserving_refs(str(code))
@@ -590,7 +655,24 @@ def parse_dbt_manifest(data: dict[str, Any], source: str = "") -> DataFlowGraph:
             if k in source_pair_to_uid:
                 synth_to_uid[f"__dbt_src__{m.group(1)}__{m.group(2)}"] = source_pair_to_uid[k]
 
-        out_cols, col_map = _extract_sql_column_lineage_for_dbt(stripped, uid, nodes, synth_to_uid)
+        expanded = None
+        if isinstance(compiled, str) and compiled.strip() and deps:
+            dependencies = {
+                dep: resource
+                for dep in deps
+                if dep in nodes
+                and isinstance(resource := raw_sources.get(dep) or raw_nodes.get(dep), dict)
+            }
+            expanded = _compiled_manifest_columns(compiled, adapter, dependencies, nodes)
+            if expanded is None:
+                warnings.append(
+                    f"{uid}: Could not uniquely bind compiled SQL to the declared inputs. Column lineage may be incomplete."
+                )
+        out_cols, col_map = (
+            expanded
+            if expanded is not None
+            else _extract_sql_column_lineage_for_dbt(stripped, nodes, synth_to_uid)
+        )
         if out_cols:
             nodes[uid].columns = merge_columns(nodes[uid].columns, out_cols)
         for dep_uid, cmap in col_map.items():
@@ -742,6 +824,8 @@ def _wire_dbt_sql_dependencies(
     )
     toks = tokenize_vql(no_comments)
     out_cols = helper._parse_query_tokens(toks, model_id, "", {})
+
+    helper.context.resolve(helper.nodes, helper.edges)
 
     # Transfer newly created CTE nodes & edges into the dbt graph
     definitions: dict[str, str] | None = None

@@ -62,6 +62,10 @@ Use the [orders project](examples/dbt_orders) to trace a dbt metric. Run `datafl
 
 Standalone SQL and VQL queries generate numbered results such as `query::1`. A query result has no physical table and the DROP exporter skips it. A SELECT INTO statement with an explicit table name links to the actual table. The parser reads SQL as text and never connects to the source database.
 
+For macros, prefer a manifest produced by a trusted dbt build. The generator reads compiled SQL when the physical tables can be matched to declared dependencies. It understands source identifiers and model aliases. Ambiguous matches fall back to source SQL with a warning. It does not run dbt, evaluate Jinja or execute your SQL.
+
+When a view passes through a single unchanged `SELECT *`, a later schema declaration in the same scan can supply its fields. Without a schema, a downstream reference such as `p.price` can establish that one field through a chain of such views. The full list remains unknown. An unqualified wildcard across several unknown tables is ambiguous.
+
 Value mappings include inputs to expressions, aggregates and window definitions. Subqueries used only to filter rows retain their object dependencies. Ordinary UNION branches are aligned by position. Provide column definitions for reliable wildcard expansion. An ambiguous field or an unresolved wildcard can leave gaps. Nested struct and array values are tracked to the top-level input column.
 
 Support varies by construct and dialect. Check parser warnings and the **Lineage coverage** dialog. A mapped link has one or more recorded column relationships. It can still omit expressions. Join keys may change which rows qualify without contributing values.

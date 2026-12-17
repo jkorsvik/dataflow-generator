@@ -8,7 +8,16 @@ from typing import TYPE_CHECKING
 from sqlglot import exp
 
 from ..models import EdgeKind, Node, NodeType, merge_columns
-from .projection import Field, Origin, Relation, Scope, group_mappings, rename, table_fields, union
+from .projection import (
+    WILDCARD_WARNING,
+    Field,
+    Origin,
+    Relation,
+    Scope,
+    rename,
+    table_fields,
+    union,
+)
 
 if TYPE_CHECKING:
     from .sql import SqlAstParser
@@ -32,7 +41,9 @@ class QueryLineage:
         self.parser.warnings.append(f"{self.target}: {detail}")
 
     def _publish(self, fields: list[Field], names: list[str] | None = None) -> None:
-        columns, groups = group_mappings(rename(fields, names or [], self._warn))
+        columns, groups = self.parser.context.collect(
+            self.target, rename(fields, names or [], self._warn)
+        )
         self.node.columns = merge_columns(self.node.columns, columns)
         for src_id, maps in groups.items():
             self.parser._add_edge(src_id, self.target, EdgeKind.DEPENDENCY, maps)
@@ -158,7 +169,11 @@ class QueryLineage:
             self._predicates(item, scope, ctes, ("this", "expressions"))
             return
         scope.sources.append(
-            Relation(names, rename(fields, item.alias_column_names, self._warn), node_id)
+            Relation(
+                names,
+                rename(fields, item.alias_column_names, self._warn),
+                self.parser.nodes.get(node_id),
+            )
         )
         for joined in item.args.get("joins") or []:
             self._join(joined, scope, ctes)
@@ -233,7 +248,7 @@ class QueryLineage:
     ) -> list[Field]:
         fields = scope.expand(table)
         if not fields or any(f.name == "*" for f in fields):
-            self._warn("Cannot fully expand * without source columns.")
+            self._warn(WILDCARD_WARNING)
         excluded = {e.name.lower() for e in star.args.get(_EXCEPT) or []}
         replacements = {
             e.alias.lower(): self._value(e, scope, ctes) for e in star.args.get("replace") or []
@@ -241,6 +256,9 @@ class QueryLineage:
         renames = {e.this.name.lower(): e.alias for e in star.args.get("rename") or []}
         result = []
         for original in fields:
+            if original.name == "*" and (excluded or replacements or renames):
+                result.append(Field("*"))
+                continue
             key = original.name.lower()
             if key not in excluded:
                 value = replacements.get(key, original)
