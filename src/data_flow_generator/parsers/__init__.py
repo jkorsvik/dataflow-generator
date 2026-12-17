@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from itertools import count
 from pathlib import Path
 
 from ..dialect import detect_dialect, is_dbt_document
@@ -33,6 +35,12 @@ def parse_sql(
     source_name: str = "",
 ) -> DataFlowGraph:
     """Parse raw SQL, Denodo VQL, dbt SQL, or JSON content into a DataFlowGraph."""
+    return _parse_document(sql, dialect, source_name, count(1))
+
+
+def _parse_document(
+    sql: str, dialect: Dialect | str | None, source_name: str, query_numbers: Iterator[int]
+) -> DataFlowGraph:
     sql = sql.removeprefix("\ufeff")
     if not sql or not sql.strip():
         raise InvalidSQLError("Input SQL/VQL/dbt content is empty.")
@@ -62,10 +70,12 @@ def parse_sql(
         resolved_dialect = detect_dialect(source_name or None, sql)
 
     if resolved_dialect == Dialect.DENODO:
-        return parse_denodo(sql, source=source_name)
+        return parse_denodo(sql, source=source_name, query_numbers=query_numbers)
     if resolved_dialect == Dialect.DBT:
         return parse_dbt_sql(sql, source=source_name)
-    return parse_sql_ast(sql, dialect=resolved_dialect, source=source_name)
+    return parse_sql_ast(
+        sql, dialect=resolved_dialect, source=source_name, query_numbers=query_numbers
+    )
 
 
 def parse_file(
@@ -110,9 +120,10 @@ def parse_directory(
 
     merged: DataFlowGraph | None = None
     skipped: list[str] = []
+    query_numbers = count(1)
     for f in files:
         try:
-            g = parse_file(f, dialect=resolved_dialect)
+            g = _parse_document(read_source(f), resolved_dialect, str(f), query_numbers)
             merged = g if merged is None else merged.merge(g)
         except (InvalidSQLError, OSError) as exc:
             skipped.append(f"{f.relative_to(dir_path)}: {exc}")

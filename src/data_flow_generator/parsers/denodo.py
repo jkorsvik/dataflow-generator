@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import count
 
 from ..graph import compute_stats
 from ..models import (
@@ -17,6 +19,17 @@ from ..models import (
     NodeType,
     merge_column_mappings,
     merge_columns,
+)
+from .projection import (
+    Field,
+    Origin,
+    Relation,
+    Scope,
+    group_mappings,
+    query_result,
+    rename,
+    table_fields,
+    union,
 )
 
 SQL_VALIDATION_PATTERNS = (
@@ -366,8 +379,9 @@ def _clean_ident(raw: str) -> str:
 class DenodoParser:
     """Stateless tokenizing recursive-descent parser for Denodo VQL dumps."""
 
-    def __init__(self, source: str = "") -> None:
+    def __init__(self, source: str = "", *, query_numbers: Iterator[int] | None = None) -> None:
         self.source = source
+        self.query_numbers = query_numbers if query_numbers is not None else count(1)
         self.nodes: dict[str, Node] = {}
         self.edges: dict[tuple[str, str, EdgeKind], list[ColumnMapping]] = {}
         self.id_lookup: dict[str, str] = {}
@@ -509,43 +523,38 @@ class DenodoParser:
         elif mappings:
             self.edges[key] = merge_column_mappings(existing, mappings)
 
-    def _scan_subqueries_in_expr(
-        self,
-        tokens: list[VqlToken],
-        target_id: str,
-        target_db: str,
-        local_ctes: dict[str, str],
-    ) -> None:
-        """Find nested (SELECT ...) or (WITH ...) inside expression/filter token spans."""
-        i = 0
-        n = len(tokens)
-        while i < n:
-            if (
-                tokens[i].is_sym("(")
-                and i + 1 < n
-                and tokens[i + 1].lower in {"select", "with", "sql"}
-            ):
-                end = _match_paren_tokens(tokens, i)
-                if end != -1:
-                    inner = tokens[i + 1 : end]
-                    if any(t.lower in {"from", "join", "with"} for t in inner):
-                        self._parse_query_tokens(inner, target_id, target_db, local_ctes)
-                        i = end + 1
-                        continue
-            i += 1
-
     def _parse_query_tokens(
         self,
         tokens: list[VqlToken],
         target_id: str,
         target_db: str,
         outer_ctes: dict[str, str],
-        *,
-        emit_edges: bool = True,
-    ) -> tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]:
-        """Recursive-descent VQL query parser extracting tables, CTEs, subqueries, and column lineage."""
+        declared: list[ColumnInfo] | None = None,
+    ) -> list[ColumnInfo]:
+        """Publish final mappings once, at a table, view, dbt model or CTE boundary."""
+        fields = self._project_query(tokens, target_id, target_db, outer_ctes)
+        if declared:
+            fields = rename(fields, [c.name for c in declared], self.warnings.append)
+        columns, groups = group_mappings(fields)
+        for src_id, maps in groups.items():
+            self._add_edge(src_id, target_id, EdgeKind.DEPENDENCY, maps)
+        return columns
+
+    def _project_query(
+        self,
+        tokens: list[VqlToken],
+        target_id: str,
+        target_db: str,
+        outer_ctes: dict[str, str],
+        parent: Scope | None = None,
+    ) -> list[Field]:
+        """Record table reads and return the value origins of each output slot."""
+        while (
+            tokens and tokens[0].is_sym("(") and _match_paren_tokens(tokens, 0) == len(tokens) - 1
+        ):
+            tokens = tokens[1:-1]
         if not tokens:
-            return [], {}
+            return []
 
         # Strip optional leading `SQL` prefix
         idx = 0
@@ -585,7 +594,12 @@ class DenodoParser:
                 cte_def = " ".join(
                     f"'{t.value}'" if t.kind == "STRING" else t.value for t in cte_body_tokens
                 )
-                cte_id = f"{target_id}::cte::{cte_name}"
+                base_id = f"{target_id}::cte::{cte_name}"
+                cte_id = base_id
+                suffix = 1
+                while cte_id in self.nodes:
+                    suffix += 1
+                    cte_id = f"{base_id}::{suffix}"
                 self.nodes[cte_id] = Node(
                     id=cte_id,
                     label=cte_name,
@@ -596,8 +610,8 @@ class DenodoParser:
                     columns=list(declared_cols),
                     metadata={"parent_id": target_id},
                 )
-                inferred_cols, _ = self._parse_query_tokens(
-                    cte_body_tokens, cte_id, target_db, local_ctes, emit_edges=True
+                inferred_cols = self._parse_query_tokens(
+                    cte_body_tokens, cte_id, target_db, local_ctes, declared_cols
                 )
                 if inferred_cols:
                     self.nodes[cte_id].columns = merge_columns(
@@ -610,56 +624,39 @@ class DenodoParser:
                     continue
                 break
 
-        rest = tokens[idx:]
-        if not rest:
-            return [], {}
-
-        # Split set operations at top level (SQL UNION / UNION ALL / INTERSECT / EXCEPT)
-        branches: list[list[VqlToken]] = []
-        cur_branch: list[VqlToken] = []
+        # Split at top-level set operators, leaving a nested query in its own scope.
+        result: list[Field] = []
+        operation = ""
+        start = idx
         depth = 0
-        b_i = 0
-        while b_i < len(rest):
-            tok = rest[b_i]
-            if tok.is_sym("("):
-                depth += 1
-            elif tok.is_sym(")"):
-                depth = max(0, depth - 1)
-            if depth == 0:
-                if (
-                    tok.is_kw("SQL")
-                    and b_i + 1 < len(rest)
-                    and rest[b_i + 1].lower in {"union", "intersect", "except"}
-                ):
-                    if cur_branch:
-                        branches.append(cur_branch)
-                        cur_branch = []
-                    b_i += 2
-                    if b_i < len(rest) and rest[b_i].lower in {"all", "distinct"}:
-                        b_i += 1
+        end = len(tokens)
+        while idx <= end:
+            if idx < end:
+                tok = tokens[idx]
+                if tok.is_sym("("):
+                    depth += 1
+                elif tok.is_sym(")"):
+                    depth = max(0, depth - 1)
+                if depth or tok.upper not in {"UNION", "EXCEPT", "INTERSECT"}:
+                    idx += 1
                     continue
-                if tok.lower in {"union", "intersect", "except"}:
-                    if cur_branch:
-                        branches.append(cur_branch)
-                        cur_branch = []
-                    b_i += 1
-                    if b_i < len(rest) and rest[b_i].lower in {"all", "distinct"}:
-                        b_i += 1
-                    continue
-            cur_branch.append(tok)
-            b_i += 1
-        if cur_branch:
-            branches.append(cur_branch)
-
-        first_cols: list[ColumnInfo] = []
-        first_orig: dict[str, list[tuple[str, str, str]]] = {}
-        for b_idx, branch in enumerate(branches):
-            b_cols, b_orig = self._parse_select_branch(
-                branch, target_id, target_db, local_ctes, emit_edges=emit_edges
+            stop = idx - 1 if idx > start and tokens[idx - 1].is_kw("SQL") else idx
+            branch = self._parse_select_branch(
+                tokens[start:stop], target_id, target_db, local_ctes, parent
             )
-            if b_idx == 0:
-                first_cols, first_orig = b_cols, b_orig
-        return first_cols, first_orig
+            if not operation:
+                result = branch
+            elif operation == "UNION":
+                result = union(result, branch, self.warnings.append)
+            # EXCEPT and INTERSECT read the right side only to test membership.
+            if idx == end:
+                break
+            operation = tokens[idx].upper
+            idx += 1
+            if idx < end and tokens[idx].upper in {"ALL", "DISTINCT"}:
+                idx += 1
+            start = idx
+        return result
 
     def _parse_select_branch(
         self,
@@ -667,32 +664,21 @@ class DenodoParser:
         target_id: str,
         target_db: str,
         local_ctes: dict[str, str],
-        *,
-        emit_edges: bool = True,
-    ) -> tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]:
-        # Unwrap parenthesized SELECT branch
-        while (
-            len(tokens) >= 2
-            and tokens[0].is_sym("(")
-            and _match_paren_tokens(tokens, 0) == len(tokens) - 1
-        ):
-            tokens = tokens[1:-1]
+        parent: Scope | None,
+    ) -> list[Field]:
         if not tokens:
-            return [], {}
-
-        pos = 0
-        if tokens[pos].is_kw("SQL"):
-            pos += 1
+            return []
+        pos = 1 if tokens[0].is_kw("SQL") else 0
         if pos >= len(tokens):
-            return [], {}
-        if tokens[pos].is_kw("WITH"):
-            return self._parse_query_tokens(
-                tokens[pos:], target_id, target_db, local_ctes, emit_edges=emit_edges
-            )
-
+            return []
+        if tokens[pos].is_kw("WITH") or (
+            tokens[pos].is_sym("(") and _match_paren_tokens(tokens, pos) == len(tokens) - 1
+        ):
+            return self._project_query(tokens[pos:], target_id, target_db, local_ctes, parent)
+        scope = Scope(parent)
         if not tokens[pos].is_kw("SELECT"):
-            self._scan_subqueries_in_expr(tokens, target_id, target_db, local_ctes)
-            return [], {}
+            self._read_nested_queries(tokens, target_id, target_db, local_ctes, scope)
+            return []
 
         pos += 1
         while pos < len(tokens) and tokens[pos].lower in {"distinct", "all"}:
@@ -713,41 +699,36 @@ class DenodoParser:
             elif depth == 0 and tok.is_kw("FROM"):
                 from_idx = scan
                 break
-            elif depth == 0 and tok.lower in CLAUSE_STOP_WORDS:
+            elif depth == 0 and tok.kind == "WORD" and tok.lower in CLAUSE_STOP_WORDS:
                 break
             scan += 1
 
-        proj_tokens = tokens[pos:from_idx] if from_idx is not None else tokens[pos:]
-        self._scan_subqueries_in_expr(proj_tokens, target_id, target_db, local_ctes)
-
-        alias_map: dict[str, str] = {}
-        subquery_outputs: dict[
-            str, tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]
-        ] = {}
-        direct_sources: list[str] = []
-
+        proj_tokens = tokens[pos:scan]
         if from_idx is not None:
-            tail_tokens = tokens[from_idx + 1 :]
-            self._scan_subqueries_in_expr(tail_tokens, target_id, target_db, local_ctes)
-            self._parse_from_clause(
-                tail_tokens,
-                target_id,
-                target_db,
-                local_ctes,
-                alias_map,
-                subquery_outputs,
-                direct_sources,
-                emit_edges=emit_edges,
-            )
+            self._parse_from_clause(tokens[from_idx + 1 :], target_id, target_db, local_ctes, scope)
+        elif scan < len(tokens):
+            self._read_nested_queries(tokens[scan:], target_id, target_db, local_ctes, scope)
+        return self._resolve_projections(proj_tokens, target_id, target_db, local_ctes, scope)
 
-        return self._resolve_projections(
-            proj_tokens,
-            target_id,
-            alias_map,
-            subquery_outputs,
-            direct_sources,
-            emit_edges=emit_edges,
-        )
+    def _read_nested_queries(
+        self,
+        tokens: list[VqlToken],
+        target_id: str,
+        target_db: str,
+        local_ctes: dict[str, str],
+        scope: Scope,
+    ) -> None:
+        """Filter subqueries affect which rows survive, not the result columns."""
+        i = 0
+        while i + 1 < len(tokens):
+            if tokens[i].is_sym("(") and tokens[i + 1].upper in {"SELECT", "SQL", "WITH"}:
+                end = _match_paren_tokens(tokens, i)
+                if end != -1:
+                    self._project_query(
+                        tokens[i + 1 : end], target_id, target_db, local_ctes, scope
+                    )
+                    i = end
+            i += 1
 
     def _parse_from_clause(
         self,
@@ -755,18 +736,11 @@ class DenodoParser:
         target_id: str,
         target_db: str,
         local_ctes: dict[str, str],
-        alias_map: dict[str, str],
-        subquery_outputs: dict[str, tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]],
-        direct_sources: list[str],
-        *,
-        emit_edges: bool,
+        scope: Scope,
     ) -> None:
-        i = 0
         n = len(tokens)
-        sub_counter = 0
 
         def _register_source_item(cur_pos: int) -> int:
-            nonlocal sub_counter
             if cur_pos < n and tokens[cur_pos].is_kw("SQL"):
                 cur_pos += 1
             if cur_pos < n and tokens[cur_pos].is_kw("FLATTEN"):
@@ -774,201 +748,98 @@ class DenodoParser:
             if cur_pos >= n:
                 return cur_pos
 
-            # Derived subquery: (SELECT ...) [AS] alias
+            names: set[str] = set()
+            src_id = ""
             if tokens[cur_pos].is_sym("("):
-                end_p = _match_paren_tokens(tokens, cur_pos)
-                if end_p == -1:
+                end = _match_paren_tokens(tokens, cur_pos)
+                if end == -1:
                     return cur_pos + 1
-                sub_tokens = tokens[cur_pos + 1 : end_p]
-                sub_cols, sub_origins = self._parse_query_tokens(
-                    sub_tokens, target_id, target_db, local_ctes, emit_edges=emit_edges
+                fields = self._project_query(
+                    tokens[cur_pos + 1 : end], target_id, target_db, local_ctes
                 )
-                cur_pos = end_p + 1
-                alias = ""
-                if cur_pos < n and tokens[cur_pos].is_kw("AS") and cur_pos + 1 < n:
-                    alias = tokens[cur_pos + 1].value.lower()
-                    cur_pos += 2
-                elif (
-                    cur_pos < n
-                    and tokens[cur_pos].kind in {"WORD", "QUOTED"}
-                    and tokens[cur_pos].lower not in CLAUSE_STOP_WORDS
-                    and tokens[cur_pos].lower not in JOIN_MODIFIERS
-                    and tokens[cur_pos].lower not in {"join", "on", "using"}
-                ):
-                    alias = tokens[cur_pos].value.lower()
-                    cur_pos += 1
-                if not alias:
-                    sub_counter += 1
-                    alias = f"_sub_{sub_counter}"
-                subquery_outputs[alias] = (sub_cols, sub_origins)
-                return cur_pos
-
-            parts, next_pos = _read_dotted_ident(tokens, cur_pos)
-            if not parts:
-                return cur_pos + 1
-            base = parts[-1]
-            if base.lower() in SQL_KEYWORDS_SKIP:
-                return next_pos
-
-            if len(parts) == 1 and base.lower() in local_ctes:
-                src_id = local_ctes[base.lower()]
+                cur_pos = end + 1
             else:
-                src_id = self._resolve_dependency(parts, target_db)
-            if src_id:
-                if src_id not in direct_sources:
-                    direct_sources.append(src_id)
-                if emit_edges:
-                    self._add_edge(src_id, target_id, EdgeKind.DEPENDENCY)
-                alias_map.setdefault(base.lower(), src_id)
+                parts, next_pos = _read_dotted_ident(tokens, cur_pos)
+                if not parts:
+                    return cur_pos + 1
+                base = parts[-1].lower()
+                if len(parts) == 1 and base in local_ctes:
+                    src_id = local_ctes[base]
+                else:
+                    src_id = self._resolve_dependency(parts, target_db)
+                if not src_id:
+                    return next_pos
+                self._add_edge(src_id, target_id, EdgeKind.DEPENDENCY)
+                names.update((base, ".".join(parts).lower()))
+                fields = table_fields(self.nodes[src_id])
+                cur_pos = next_pos
 
-            # Read optional alias
-            if next_pos < n and tokens[next_pos].is_kw("AS") and next_pos + 1 < n:
-                if tokens[next_pos + 1].kind in {"WORD", "QUOTED"}:
-                    if src_id:
-                        alias_map[tokens[next_pos + 1].value.lower()] = src_id
-                    next_pos += 2
-            elif (
-                next_pos < n
-                and tokens[next_pos].kind in {"WORD", "QUOTED"}
-                and tokens[next_pos].lower not in CLAUSE_STOP_WORDS
-                and tokens[next_pos].lower not in JOIN_MODIFIERS
-                and tokens[next_pos].lower not in {"join", "on", "using", "sql"}
+            # A FROM alias scopes the underlying table or derived projection.
+            if cur_pos < n and tokens[cur_pos].is_kw("AS"):
+                cur_pos += 1
+            if (
+                cur_pos < n
+                and tokens[cur_pos].kind in {"WORD", "QUOTED"}
+                and tokens[cur_pos].lower not in CLAUSE_STOP_WORDS
+                and tokens[cur_pos].lower not in JOIN_MODIFIERS
+                and tokens[cur_pos].lower not in {"join", "on", "using", "sql"}
             ):
-                if src_id:
-                    alias_map[tokens[next_pos].value.lower()] = src_id
-                next_pos += 1
-            return next_pos
+                names = {tokens[cur_pos].value.lower()}
+                cur_pos += 1
+                if cur_pos < n and tokens[cur_pos].is_sym("("):
+                    end = _match_paren_tokens(tokens, cur_pos)
+                    if end != -1:
+                        aliases = _parse_vql_columns(tokens[cur_pos + 1 : end])
+                        fields = rename(fields, [col.name for col in aliases], self.warnings.append)
+                        cur_pos = end + 1
+            scope.sources.append(Relation(names, fields, src_id))
+            return cur_pos
 
-        # First table factor after FROM
-        i = _register_source_item(i)
-
-        # Remaining comma-joins and JOIN clauses until top-level stop keyword
-        depth = 0
+        i = _register_source_item(0)
         while i < n:
             tok = tokens[i]
             if tok.is_sym("("):
-                depth += 1
-                i += 1
-                continue
-            if tok.is_sym(")"):
-                depth = max(0, depth - 1)
-                i += 1
-                continue
-            if depth > 0:
-                i += 1
-                continue
-            if tok.lower in CLAUSE_STOP_WORDS:
+                end = _match_paren_tokens(tokens, i)
+                if end == -1:
+                    break
+                self._read_nested_queries(
+                    tokens[i : end + 1], target_id, target_db, local_ctes, scope
+                )
+                i = end + 1
+            elif tok.is_sym(",") or tok.is_kw("JOIN"):
+                i = _register_source_item(i + 1)
+            elif tok.is_kw("USING") and i + 1 < n and tokens[i + 1].is_sym("("):
+                end = _match_paren_tokens(tokens, i + 1)
+                if end == -1:
+                    break
+                if len(scope.sources) >= 2:
+                    left = Scope(sources=scope.sources[:-1], using=scope.using)
+                    for key in _parse_vql_columns(tokens[i + 2 : end]):
+                        scope.using[key.name.lower()] = Field(
+                            key.name, left.resolve(key.name) or ()
+                        )
+                i = end + 1
+            elif tok.kind == "WORD" and tok.lower in CLAUSE_STOP_WORDS:
+                self._read_nested_queries(tokens[i:], target_id, target_db, local_ctes, scope)
                 break
-            if tok.is_sym(","):
-                i = _register_source_item(i + 1)
-                continue
-            if tok.is_kw("JOIN"):
-                i = _register_source_item(i + 1)
-                continue
-            if tok.lower in JOIN_MODIFIERS:
-                # Look ahead to see if this modifier leads to JOIN
-                j = i + 1
-                while j < n and tokens[j].lower in JOIN_MODIFIERS:
-                    j += 1
-                if j < n and tokens[j].is_kw("JOIN"):
-                    i = _register_source_item(j + 1)
-                    continue
-            i += 1
+            else:
+                i += 1
 
     def _resolve_projections(
         self,
         proj_tokens: list[VqlToken],
         target_id: str,
-        alias_map: dict[str, str],
-        subquery_outputs: dict[str, tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]],
-        direct_sources: list[str],
-        *,
-        emit_edges: bool,
-    ) -> tuple[list[ColumnInfo], dict[str, list[tuple[str, str, str]]]]:
-        output_cols: list[ColumnInfo] = []
-        col_origins: dict[str, list[tuple[str, str, str]]] = {}
-        seen_cols: set[str] = set()
-
-        def _record(out_col: str, src_id: str, src_col: str, tx: str, dtype: str = "") -> None:
-            low = out_col.lower()
-            if low not in seen_cols:
-                seen_cols.add(low)
-                output_cols.append(ColumnInfo(name=out_col, data_type=dtype))
-            col_origins.setdefault(low, [])
-            if src_id and (src_id, src_col, tx) not in col_origins[low]:
-                col_origins[low].append((src_id, src_col, tx))
-            if emit_edges and src_id:
-                self._add_edge(
-                    src_id,
-                    target_id,
-                    EdgeKind.DEPENDENCY,
-                    [ColumnMapping(source_column=src_col, target_column=out_col, transform=tx)],
-                )
-
-        def _resolve_col(alias_key: str, col_name: str, tx: str) -> list[tuple[str, str, str]]:
-            clow = col_name.lower()
-            if alias_key:
-                if alias_key in subquery_outputs:
-                    _sc, sorig = subquery_outputs[alias_key]
-                    return [
-                        (sid, scol, tx if tx != "direct" else stx)
-                        for sid, scol, stx in sorig.get(clow, [])
-                    ]
-                if alias_key in alias_map:
-                    return [(alias_map[alias_key], col_name, tx)]
-                return []
-            # Unqualified
-            sub_hits: list[tuple[str, str, str]] = []
-            for _sc, sorig in subquery_outputs.values():
-                for sid, scol, stx in sorig.get(clow, []):
-                    sub_hits.append((sid, scol, tx if tx != "direct" else stx))
-            if sub_hits:
-                return sub_hits
-            matching = [
-                sid
-                for sid in direct_sources
-                if (nd := self.nodes.get(sid)) and any(c.name.lower() == clow for c in nd.columns)
-            ]
-            if len(matching) == 1:
-                return [(matching[0], col_name, tx)]
-            if len(direct_sources) == 1:
-                return [(direct_sources[0], col_name, tx)]
-            return []
-
+        target_db: str,
+        local_ctes: dict[str, str],
+        scope: Scope,
+    ) -> list[Field]:
+        outputs: list[Field] = []
         for item in _split_top_level_commas(proj_tokens):
-            if not item:
-                continue
-            # Bare `*`
             if len(item) == 1 and item[0].is_sym("*"):
-                for _sc, sorig in subquery_outputs.values():
-                    for sc in _sc:
-                        for sid, scol, stx in sorig.get(sc.name.lower(), []):
-                            _record(sc.name, sid, scol, stx, sc.data_type)
-                for sid in direct_sources:
-                    nd = self.nodes.get(sid)
-                    if nd:
-                        for sc in nd.columns:
-                            _record(sc.name, sid, sc.name, "direct", sc.data_type)
+                outputs.extend(scope.expand())
                 continue
-            # Qualified `alias.*`
-            if (
-                len(item) == 3
-                and item[0].kind in {"WORD", "QUOTED"}
-                and item[1].is_sym(".")
-                and item[2].is_sym("*")
-            ):
-                ak = item[0].value.lower()
-                if ak in subquery_outputs:
-                    scols, sorig = subquery_outputs[ak]
-                    for sc in scols:
-                        for sid, scol, stx in sorig.get(sc.name.lower(), []):
-                            _record(sc.name, sid, scol, stx, sc.data_type)
-                elif ak in alias_map:
-                    sid = alias_map[ak]
-                    nd = self.nodes.get(sid)
-                    if nd:
-                        for sc in nd.columns:
-                            _record(sc.name, sid, sc.name, "direct", sc.data_type)
+            if len(item) == 3 and item[1].is_sym(".") and item[2].is_sym("*"):
+                outputs.extend(scope.expand(item[0].value))
                 continue
 
             # Split optional top-level `AS alias` or trailing identifier alias
@@ -1004,88 +875,68 @@ class DenodoParser:
                 out_name = item[-1].value
                 expr_toks = item[:-1]
 
-            # Simple column ref: `col` or `alias.col`
-            if (
-                len(expr_toks) == 1
-                and expr_toks[0].kind in {"WORD", "QUOTED"}
-                and (expr_toks[0].kind == "QUOTED" or expr_toks[0].lower not in SQL_KEYWORDS_SKIP)
-            ):
-                src_col = expr_toks[0].value
-                col_out = out_name or src_col
-                hits = _resolve_col("", src_col, "direct")
-                if col_out.lower() not in seen_cols:
-                    seen_cols.add(col_out.lower())
-                    output_cols.append(ColumnInfo(name=col_out))
-                for sid, scol, tx in hits:
-                    _record(col_out, sid, scol, tx)
-                continue
-
-            if (
-                len(expr_toks) == 3
-                and expr_toks[0].kind in {"WORD", "QUOTED"}
-                and expr_toks[1].is_sym(".")
-                and expr_toks[2].kind in {"WORD", "QUOTED"}
-            ):
-                ak = expr_toks[0].value.lower()
-                src_col = expr_toks[2].value
-                col_out = out_name or src_col
-                hits = _resolve_col(ak, src_col, "direct")
-                if col_out.lower() not in seen_cols:
-                    seen_cols.add(col_out.lower())
-                    output_cols.append(ColumnInfo(name=col_out))
-                for sid, scol, tx in hits:
-                    _record(col_out, sid, scol, tx)
-                continue
-
-            # Complex expression / aggregation
-            if not out_name:
-                continue
-            has_agg = any(
-                expr_toks[k].lower in AGG_FUNC_NAMES
-                and k + 1 < len(expr_toks)
-                and expr_toks[k + 1].is_sym("(")
-                for k in range(len(expr_toks))
-            )
-            tx = "aggregation" if has_agg else "expression"
-            if out_name.lower() not in seen_cols:
-                seen_cols.add(out_name.lower())
-                output_cols.append(ColumnInfo(name=out_name))
-
-            t_i = 0
-            while t_i < len(expr_toks):
-                tok = expr_toks[t_i]
-                if tok.kind in {"WORD", "QUOTED"}:
-                    # Skip function names followed by '('
-                    if t_i + 1 < len(expr_toks) and expr_toks[t_i + 1].is_sym("("):
-                        t_i += 1
+            # Look up qualified and unqualified columns in this SELECT's scope.
+            simple = len(expr_toks) == 1 or (len(expr_toks) == 3 and expr_toks[1].is_sym("."))
+            inputs: list[Origin] = []
+            aggregate = False
+            i = 0
+            while i < len(expr_toks):
+                tok = expr_toks[i]
+                if (
+                    tok.is_sym("(")
+                    and i + 1 < len(expr_toks)
+                    and expr_toks[i + 1].upper in {"SELECT", "WITH", "SQL"}
+                ):
+                    end = _match_paren_tokens(expr_toks, i)
+                    if end != -1:
+                        nested = self._project_query(
+                            expr_toks[i + 1 : end], target_id, target_db, local_ctes, scope
+                        )
+                        if len(nested) == 1 and not (i and expr_toks[i - 1].is_kw("EXISTS")):
+                            inputs.extend(nested[0].inputs)
+                        i = end + 1
                         continue
-                    if (
-                        t_i + 2 < len(expr_toks)
-                        and expr_toks[t_i + 1].is_sym(".")
-                        and expr_toks[t_i + 2].kind in {"WORD", "QUOTED"}
-                    ):
-                        for sid, scol, stx in _resolve_col(
-                            tok.value.lower(), expr_toks[t_i + 2].value, tx
-                        ):
-                            _record(out_name, sid, scol, stx)
-                        t_i += 3
-                        continue
-                    # Exclude CAST types and window syntax, but preserve quoted fields.
-                    is_type = (t_i > 0 and expr_toks[t_i - 1].is_kw("as")) or (
-                        t_i > 1
-                        and expr_toks[t_i - 2].is_sym(":")
-                        and expr_toks[t_i - 1].is_sym(":")
+                if tok.kind not in {"WORD", "QUOTED"}:
+                    i += 1
+                    continue
+                parts, after = _read_dotted_ident(expr_toks, i)
+                if after < len(expr_toks) and expr_toks[after].is_sym("("):
+                    aggregate |= parts[-1].lower() in AGG_FUNC_NAMES
+                    i = after
+                    continue
+                is_type = (i > 0 and expr_toks[i - 1].is_kw("as")) or (
+                    i > 1 and expr_toks[i - 2].is_sym(":") and expr_toks[i - 1].is_sym(":")
+                )
+                if not is_type and (
+                    len(parts) > 1
+                    or tok.kind == "QUOTED"
+                    or (tok.lower not in SQL_KEYWORDS_SKIP and tok.lower not in EXPRESSION_KEYWORDS)
+                ):
+                    origins = scope.resolve(parts[-1], ".".join(parts[:-1]))
+                    if origins is None:
+                        self.warnings.append(
+                            f"{target_id}: Ambiguous column {parts[-1]}. Field mapping omitted."
+                        )
+                    else:
+                        inputs.extend(origins)
+                    if not out_name and after == len(expr_toks) and i == 0:
+                        out_name = parts[-1]
+                        simple = True
+                i = after
+            values = tuple(
+                dict.fromkeys(
+                    origin._replace(
+                        transform="aggregation"
+                        if aggregate or origin.transform == "aggregation"
+                        else origin.transform
+                        if simple
+                        else "expression"
                     )
-                    if not is_type and (
-                        tok.kind == "QUOTED"
-                        or tok.lower not in SQL_KEYWORDS_SKIP
-                        and tok.lower not in EXPRESSION_KEYWORDS
-                    ):
-                        for sid, scol, stx in _resolve_col("", tok.value, tx):
-                            _record(out_name, sid, scol, stx)
-                t_i += 1
-
-        return output_cols, col_origins
+                    for origin in inputs
+                )
+            )
+            outputs.append(Field(out_name, values))
+        return outputs
 
     def _extract_kv_string(self, tokens: list[VqlToken], key: str) -> list[str]:
         """Extract all string values for `KEY = '...'` at token level."""
@@ -1131,6 +982,14 @@ class DenodoParser:
         # CONNECT DATABASE <db> | CREATE [OR REPLACE] DATABASE <db>
         if tokens[0].is_kw("CONNECT") and n >= 3 and tokens[1].is_kw("DATABASE"):
             self.current_db = _clean_ident(tokens[2].value)
+            return
+
+        if tokens[0].upper in {"SELECT", "WITH"} or (
+            tokens[0].is_kw("SQL") and n > 1 and tokens[1].upper in {"SELECT", "WITH"}
+        ):
+            result = query_result(next(self.query_numbers), raw_stmt)
+            self.nodes[result.id] = result
+            result.columns = self._parse_query_tokens(tokens, result.id, self.current_db, {})
             return
 
         if not tokens[0].is_kw("CREATE") and not tokens[0].is_kw("ALTER"):
@@ -1410,7 +1269,9 @@ class DenodoParser:
                 break
 
         if query_tokens:
-            out_cols, _ = self._parse_query_tokens(query_tokens, target_id, target_db, {})
+            out_cols = self._parse_query_tokens(
+                query_tokens, target_id, target_db, {}, declared_cols
+            )
             if out_cols:
                 self.nodes[target_id].columns = merge_columns(
                     self.nodes[target_id].columns, out_cols
@@ -1418,7 +1279,9 @@ class DenodoParser:
         elif not is_view and dlq_vals:
             for dlq in dlq_vals:
                 dlq_tokens = tokenize_vql(dlq)
-                out_cols, _ = self._parse_query_tokens(dlq_tokens, target_id, target_db, {})
+                out_cols = self._parse_query_tokens(
+                    dlq_tokens, target_id, target_db, {}, declared_cols
+                )
                 if out_cols:
                     self.nodes[target_id].columns = merge_columns(
                         self.nodes[target_id].columns, out_cols
@@ -1472,6 +1335,8 @@ class DenodoParser:
         return graph
 
 
-def parse_denodo(content: str, source: str = "") -> DataFlowGraph:
+def parse_denodo(
+    content: str, source: str = "", *, query_numbers: Iterator[int] | None = None
+) -> DataFlowGraph:
     """Parse Denodo VQL content into a DataFlowGraph using a recursive-descent parser."""
-    return DenodoParser(source=source).parse(content)
+    return DenodoParser(source=source, query_numbers=query_numbers).parse(content)

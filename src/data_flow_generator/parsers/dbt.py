@@ -168,7 +168,7 @@ def _extract_sql_column_lineage_for_dbt(
     nodes: dict[str, Node],
     synth_to_uid: dict[str, str],
 ) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]]:
-    """Use sqlglot via Denodo/SQL tokens on preprocessed dbt SQL body to extract projection columns & lineage.
+    """Resolve the preprocessed dbt model with the VQL token parser.
 
     Returns (inferred_output_columns, {upstream_uid: [ColumnMapping, ...]}).
     """
@@ -197,7 +197,7 @@ def _extract_sql_column_lineage_for_dbt(
         type=NodeType.DBT_MODEL,
     )
     toks = tokenize_vql(sql_body)
-    out_cols, col_origins = helper._parse_query_tokens(toks, target_alias, "", {}, emit_edges=False)
+    out_cols = helper._parse_query_tokens(toks, target_alias, "", {})
 
     # Collapse CTE mappings transitively to upstream manifest nodes
     upstream_mappings: dict[str, list[ColumnMapping]] = {}
@@ -222,12 +222,18 @@ def _extract_sql_column_lineage_for_dbt(
             return acc
         return []
 
-    for col in out_cols:
-        for src_id, src_col, tx in col_origins.get(col.name.lower(), []):
-            for real_uid, real_col, final_tx in _trace_to_real(src_id, src_col, tx, set()):
+    for (src_id, dst_id, _), mappings in helper.edges.items():
+        if dst_id != target_alias:
+            continue
+        for mapping in mappings:
+            for real_uid, real_col, final_tx in _trace_to_real(
+                src_id, mapping.source_column, mapping.transform, set()
+            ):
                 upstream_mappings.setdefault(real_uid, []).append(
                     ColumnMapping(
-                        source_column=real_col, target_column=col.name, transform=final_tx
+                        source_column=real_col,
+                        target_column=mapping.target_column,
+                        transform=final_tx,
                     )
                 )
 
@@ -735,7 +741,7 @@ def _wire_dbt_sql_dependencies(
         columns=list(model_node.columns),
     )
     toks = tokenize_vql(no_comments)
-    out_cols, _ = helper._parse_query_tokens(toks, model_id, "", {}, emit_edges=True)
+    out_cols = helper._parse_query_tokens(toks, model_id, "", {})
 
     # Transfer newly created CTE nodes & edges into the dbt graph
     definitions: dict[str, str] | None = None
