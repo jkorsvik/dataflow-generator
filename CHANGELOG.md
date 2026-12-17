@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0rc2
+
+- Track each projected value to its source through derived tables, CTE output lists and correlated scalar queries. Keep filters as table dependencies. Align UNION branches and write targets by position.
+- Apply the same projection rules to SQL, Denodo VQL, dbt SQL and dbt manifests. Add regression tests across dialects and supported SQLGlot versions.
+- Generate results for standalone queries. Recognize SELECT INTO targets and SQL Server temporary tables. Trace common UNNEST and FLATTEN expressions back to the input column.
+- Add the revenue example and test its arithmetic and filter behavior in SQLite. Exercise its four column mappings on installed wheels and in the Windows kit.
+- Prepare PyPI Trusted Publishing with signed PEP 740 attestations for the wheel and source archive, plus an independent verification step. Manual runs remain test-only.
+
 ## 1.2.0rc1
 
 - Add `dataflow --version` and test the wheel on Linux, Windows and macOS with both dependency options. Verify the source archive by rebuilding the wheel. The Windows kit includes an offline Python interpreter.

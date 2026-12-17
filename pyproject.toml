@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "data-flow-generator"
-version = "1.2.0rc1"
+version = "1.2.0rc2"
 description = "Interactive data lineage visualization and DROP-impact analyzer for SQL, Denodo VQL, and dbt"
 readme = "README.md"
 license = { text = "MIT" }

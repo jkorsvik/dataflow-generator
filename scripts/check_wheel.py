@@ -15,6 +15,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "examples" / "snowflake_medallion.sql"
+# The embedded viewer follows the paired app's version, independent of CLI releases.
+VIEWER_VERSION = "1.2.0-rc.1"
 
 
 def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> None:
@@ -47,7 +49,7 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     assert sdist.name == f"{stem}.tar.gz"
     viewer = "data_flow_generator/templates/viewer.html"
     template = (ROOT / "src" / viewer).read_bytes()
-    assert f'content="DataFlow {label}"'.encode() in template
+    assert f'content="DataFlow {VIEWER_VERSION}"'.encode() in template
     with ZipFile(wheel) as package:
         assert package.testzip() is None
         assert package.read(viewer) == template
@@ -133,6 +135,18 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     trace = run("columns", target, "gmv_usd")
     assert "gold.fct_orders.amount_usd --[aggregation]--> gold.mv_daily_gmv.gmv_usd" in trace
     assert trace.count("-->") == 6
+
+    revenue = subprocess.check_output(
+        [cli, "columns", ROOT / "examples/revenue_union.sql", "daily_revenue", "revenue"],
+        cwd=folder,
+        env=env,
+        encoding="utf-8",
+    )
+    assert "archived_orders.subtotal --[direct]--> all_sales.net_amount" in revenue
+    assert "current_orders.gross_amount --[expression]--> all_sales.net_amount" in revenue
+    assert "current_orders.discount --[expression]--> all_sales.net_amount" in revenue
+    assert "all_sales.net_amount --[aggregation]--> daily_revenue.revenue" in revenue
+    assert revenue.count("-->") == 4 and "refunds" not in revenue
 
     metric = subprocess.check_output(
         [cli, "columns", ROOT / "examples/dbt_orders", "metric.shop.weekly_sales", "weekly_sales"],

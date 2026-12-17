@@ -63,6 +63,7 @@ def build(wheel: Path, dest: Path) -> str:
     with ZipFile(wheel) as distribution:
         include(distribution)
     files[SAMPLE] = (ROOT / "examples" / SAMPLE).read_bytes()
+    files["revenue_union.sql"] = (ROOT / "examples/revenue_union.sql").read_bytes()
     project = ROOT / "examples/dbt_orders"
     for path in project.rglob("*"):
         if path.suffix in {".sql", ".yml"} and path.is_file() and not path.is_symlink():
@@ -77,6 +78,7 @@ def build(wheel: Path, dest: Path) -> str:
         "call dataflow.cmd --version || goto failed\r\n"
         f"call dataflow.cmd inspect {SAMPLE} || goto failed\r\n"
         f"call dataflow.cmd columns {SAMPLE} gold.mv_daily_gmv gmv_usd || goto failed\r\n"
+        "call dataflow.cmd columns revenue_union.sql daily_revenue revenue || goto failed\r\n"
         f"call dataflow.cmd build {SAMPLE} -o sample-report.html || goto failed\r\n"
         "echo Open sample-report.html in this folder to explore the graph.\r\n"
         "set result=0\r\ngoto done\r\n:failed\r\nset result=1\r\n:done\r\npopd\r\n"
@@ -87,6 +89,9 @@ def build(wheel: Path, dest: Path) -> str:
         b"Extract the entire folder. Double-click Check sample.cmd to create or replace "
         b"sample-report.html here. Expect 19 objects, 20 links and six column mappings.\r\n"
         b"Open sample-report.html and search for gmv_usd. Expand Aggregation to see the SQL.\r\n\r\n"
+        b"To check a UNION and a filter, run this in PowerShell.\r\n"
+        b".\\dataflow.cmd columns revenue_union.sql daily_revenue revenue\r\n"
+        b"Expect four steps to gross_amount, discount and subtotal. Refunds only filter rows.\r\n\r\n"
         b"To trace a metric through a local dbt project, run this in PowerShell.\r\n"
         b".\\dataflow.cmd columns dbt_orders metric.shop.weekly_sales weekly_sales\r\n"
         b"Expect 13 steps reaching the amount and discount columns on sales.orders.\r\n\r\n"
@@ -136,6 +141,8 @@ def check(dest: Path) -> None:
             timeout=90,
         )
         assert f"dataflow {VERSION}" in result and "gold.mv_daily_gmv.gmv_usd" in result
+        assert "archived_orders.subtotal --[direct]--> all_sales.net_amount" in result
+        assert "all_sales.net_amount --[aggregation]--> daily_revenue.revenue" in result
         html = (cwd / "sample-report.html").read_text(encoding="utf-8")
         graph = json.loads(
             html.split('id="dataflow-payload" type="application/json">')[1].split("</script>")[0]

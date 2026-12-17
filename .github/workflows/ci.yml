@@ -33,6 +33,15 @@ jobs:
           uv run --locked ruff format --check .
           uv run --locked mypy src/
           uv run --locked pytest
+      - name: Test the lower bound and each earlier supported SQLGlot series
+        run: |
+          for version in 26.16.3 26.33.0 27.29.0 28.10.1 29.0.1; do
+            echo "Checking SQLGlot $version"
+            uv run --locked --isolated --with "sqlglot==$version" python -m pytest -q --no-cov
+          done
+      - name: Test the PyPI verifier against a signed reference file and a changed copy
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+        run: uv run --no-project scripts/verify_provenance.py --self-test
       - name: Check the Pages report against the embedded viewer
         run: |
           uv run --locked dataflow build examples/denodo_enterprise.vql -o "$RUNNER_TEMP/sample.html"

@@ -6,6 +6,8 @@
 
 Generate a searchable, self-contained lineage report from SQL, Denodo VQL or a dbt project. Share the HTML with a reviewer, export a Schema 2.1 graph as JSON, or query the graph in Python. Parsing and reporting use local files. No database connection is required.
 
+**Test build 1.2.0rc2** pairs the generator with the app’s 1.2.0-rc.1 viewer. The CLI and viewer have separate versions. The commands below use this checkout. Check [PyPI](https://pypi.org/project/data-flow-generator/) for the published version.
+
 ## Try a review
 
 From this checkout, install [uv](https://docs.astral.sh/uv/) and run the bundled Snowflake example.
@@ -20,6 +22,17 @@ Open `lineage.html` in a browser. Press `Ctrl+K` or `⌘K` and enter `gmv_usd`. 
 
 The [Denodo example](example/index.html) is another generated report. Download the raw HTML to run it locally. The viewer shares its interface with the [desktop and browser app](https://github.com/jkorsvik/dataflow-app). A report contains a graph and its viewer. Use the CLI or the app to parse a new source file.
 
+### Check the calculation behind a field
+
+The [revenue example](examples/revenue_union.sql) combines two order histories. Run the following commands from the checkout.
+
+```sh
+uv run --locked dataflow columns examples/revenue_union.sql daily_revenue revenue
+uv run --locked dataflow build examples/revenue_union.sql -o revenue.html
+```
+
+The trace has four steps. The current orders contribute gross amount minus discount. The archive contributes subtotal in the same position in the UNION. Both feed the sum. Refunds filter out rows, so the graph shows a dependency on refunds without drawing a value mapping from the refund ID to revenue.
+
 ## Test a Windows build
 
 For a self-contained x64 test, extract **DataFlow-Generator-Windows-x64.zip** and double-click **Check sample.cmd**. It creates or replaces `sample-report.html` in the extracted folder. Open that file in a browser. For another source, use `.\dataflow.cmd build "C:\path to\schema.sql" -o review.html` in PowerShell. The kit bundles Python 3.13.17 from the Python Software Foundation's NuGet distribution, the locked PyYAML and SQLGlot wheels and the tested application package. Remove the extracted folder to remove the kit.
@@ -28,13 +41,13 @@ The **DataFlow-Python** artifact in [CI](https://github.com/jkorsvik/dataflow-ge
 
 ```powershell
 py -3.12 -m venv .venv-test
-.\.venv-test\Scripts\python.exe -m pip install .\dist\data_flow_generator-1.2.0rc1-py3-none-any.whl
+.\.venv-test\Scripts\python.exe -m pip install .\dist\data_flow_generator-1.2.0rc2-py3-none-any.whl
 .\.venv-test\Scripts\dataflow.exe --version
 .\.venv-test\Scripts\dataflow.exe inspect examples\snowflake_medallion.sql
 .\.venv-test\Scripts\dataflow.exe build examples\snowflake_medallion.sql -o review.html
 ```
 
-Expect version `1.2.0rc1`, 19 objects and 20 links. The graph schema remains 2.1. Normal package installation can fetch dependencies from PyPI.
+Expect version `1.2.0rc2`, 19 objects and 20 links. The graph schema remains 2.1. Normal package installation can fetch dependencies from PyPI.
 
 ## Supported inputs
 
@@ -46,6 +59,10 @@ Save text as UTF-8 or UTF-16 with a byte order mark. This includes SQL Server sc
 - **DataFlow graph JSON** can reload a previous export. The graph describes dependencies known to the parser when it ran.
 
 Use the [orders project](examples/dbt_orders) to trace a dbt metric. Run `dataflow columns examples/dbt_orders metric.shop.weekly_sales weekly_sales` in this checkout, or `.\dataflow.cmd columns dbt_orders metric.shop.weekly_sales weekly_sales` in the Windows kit. Expect 13 mappings through net sales to `amount` and `discount` on `sales.orders`. Scans read simple metrics under models, derived and cumulative inputs, ratios, conversion references and older semantic measures. A constant such as `expr: 1` produces a model link without assigning it to an arbitrary field. Check the warnings from `dataflow inspect` for macros and missing inputs.
+
+Standalone SQL and VQL queries generate numbered results such as `query::1`. A query result has no physical table and the DROP exporter skips it. A SELECT INTO statement with an explicit table name links to the actual table. The parser reads SQL as text and never connects to the source database.
+
+Value mappings include inputs to expressions, aggregates and window definitions. Subqueries used only to filter rows retain their object dependencies. Ordinary UNION branches are aligned by position. Provide column definitions for reliable wildcard expansion. An ambiguous field or an unresolved wildcard can leave gaps. Nested struct and array values are tracked to the top-level input column.
 
 Support varies by construct and dialect. Check parser warnings and the **Lineage coverage** dialog. A mapped link has one or more recorded column relationships. It can still omit expressions. Join keys may change which rows qualify without contributing values.
 
@@ -130,7 +147,7 @@ uv run --locked python scripts/check_wheel.py --fast
 uv run --locked python scripts/windows_kit.py
 ```
 
-Pass `--dist dist` to test a distribution directory containing one wheel and its source archive. Pass `--tag v1.2.0-rc.1` to check the candidate version. CI rebuilds the wheel from the source archive and compares the bytes. It installs that wheel on Linux, Windows and both Apple silicon and Intel Macs across Python 3.12–3.15. The build constraints pin Hatchling and its dependencies for uv 0.13.9. To refresh them, run `printf 'hatchling>=1.25\n' | uv pip compile - --universal --python-version 3.12 --generate-hashes --no-header -o scripts/build-constraints.txt` and review the changes.
+Pass `--dist dist` to test a distribution directory containing one wheel and its source archive. Pass `--tag v1.2.0-rc.2` to check the candidate version. CI rebuilds the wheel from the source archive and compares the bytes. It installs that wheel on Linux, Windows and both Apple silicon and Intel Macs across Python 3.12–3.15. The build constraints pin Hatchling and its dependencies for uv 0.13.9. To refresh them, run `printf 'hatchling>=1.25\n' | uv pip compile - --universal --python-version 3.12 --generate-hashes --no-header -o scripts/build-constraints.txt` and review the changes.
 
 Manual package workflows only build and test artifacts. PyPI publication requires a published, stable GitHub release whose tag matches the package version and all platform checks to pass.
 
@@ -147,3 +164,17 @@ uv run --locked dataflow build examples/denodo_enterprise.vql -o example/index.h
 ```
 
 Rebuild the Python distribution after updating the viewer. Its embedded font and icon notices travel with the HTML.
+
+## PyPI publishing and verification
+
+The PyPI project owner must configure a [Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) under [project publishing settings](https://pypi.org/manage/project/data-flow-generator/settings/publishing/). Use owner `jkorsvik`, repository `dataflow-generator`, workflow `publish.yml` and GitHub environment `production`. Keep the environment restricted to reviewed releases. The publish job requests a short-lived OpenID Connect identity. It has no stored PyPI token fallback.
+
+A manual run of **Publish Python Package** tests the verifier against a signed public reference wheel and an altered copy, then exercises the builds. The upload and post-publication check are skipped. To test the verifier independently, run `uv run --no-project scripts/verify_provenance.py --self-test`.
+
+A stable GitHub release uses the same wheel and source archive tested in CI. PyPA’s publishing action requests [PEP 740 attestations](https://docs.pypi.org/attestations/) for both. A separate read-only job checks the PyPI publisher record and verifies the signatures, repository, workflow, tag, commit and file digests against the tested artifacts. To repeat that check, extract the corresponding **DataFlow-Python** artifact into a clean directory and use the tag and full source commit from the release run.
+
+```sh
+uv run --no-project scripts/verify_provenance.py --dist dist --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+```
+
+A failed verification after upload needs investigation. Check both files on PyPI before any further release. A release without provenance stays that way. The signatures attest the publishing identity and bytes. They do not certify the accuracy of a generated graph.
