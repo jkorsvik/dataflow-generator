@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
+from dataclasses import replace
 
 from sqlglot import Dialect as SqlglotDialect
 from sqlglot import ErrorLevel, TokenType, exp
@@ -563,12 +564,10 @@ class SqlAstParser:
         if target_node:
             combined = merge_columns(target_node.columns, cols)
             target_node.columns = [
-                ColumnInfo(
-                    name=c.name,
-                    data_type=c.data_type,
+                replace(
+                    c,
                     is_pk=c.is_pk or c.name.lower() in pk_cols,
                     is_fk=c.is_fk or c.name.lower() in fk_cols,
-                    description=c.description,
                 )
                 for c in combined
             ]
@@ -806,15 +805,7 @@ class SqlAstParser:
                         found = False
                         for c in self.nodes[nid].columns:
                             if c.name.lower() == col_name.lower():
-                                updated.append(
-                                    ColumnInfo(
-                                        name=c.name,
-                                        data_type=c.data_type,
-                                        is_pk=c.is_pk,
-                                        is_fk=c.is_fk,
-                                        description=comment_text,
-                                    )
-                                )
+                                updated.append(replace(c, description=comment_text))
                                 found = True
                             else:
                                 updated.append(c)

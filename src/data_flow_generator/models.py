@@ -87,6 +87,8 @@ class ColumnInfo:
     is_pk: bool = False
     is_fk: bool = False
     description: str = ""
+    # Some SQL engines use a formula as an unaliased column's heading.
+    is_expression_name: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +97,7 @@ class ColumnInfo:
             "is_pk": self.is_pk,
             "is_fk": self.is_fk,
             "description": self.description,
+            **({"is_expression_name": True} if self.is_expression_name else {}),
         }
 
     @classmethod
@@ -104,6 +107,7 @@ class ColumnInfo:
             data_type=str(data.get("data_type") or ""),
             is_pk=bool(data.get("is_pk", False)),
             is_fk=bool(data.get("is_fk", False)),
+            is_expression_name=bool(data.get("is_expression_name", False)),
             description=str(data.get("description") or ""),
         )
 
@@ -156,6 +160,7 @@ def merge_columns(existing: list[ColumnInfo], incoming: list[ColumnInfo]) -> lis
                 data_type=prev.data_type or col.data_type,
                 is_pk=prev.is_pk or col.is_pk,
                 is_fk=prev.is_fk or col.is_fk,
+                is_expression_name=prev.is_expression_name or col.is_expression_name,
                 description=prev.description or col.description,
             )
     return [merged[k] for k in ordered_keys]

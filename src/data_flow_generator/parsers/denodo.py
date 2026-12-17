@@ -316,6 +316,23 @@ def _read_dotted_ident(tokens: list[VqlToken], pos: int) -> tuple[list[str], int
     return parts, idx
 
 
+def _aggregate_heading(tokens: list[VqlToken]) -> str:
+    """Label a bare aggregate on * or a column without copying literals into a name."""
+    if (
+        len(tokens) < 4
+        or tokens[0].lower not in AGG_FUNC_NAMES
+        or not tokens[1].is_sym("(")
+        or not tokens[-1].is_sym(")")
+    ):
+        return ""
+    parts, stop = _read_dotted_ident(tokens, 2)
+    if parts and stop == len(tokens) - 1:
+        return f"{tokens[0].upper}({'.'.join(parts)})"
+    if len(tokens) == 4 and tokens[2].is_sym("*"):
+        return f"{tokens[0].upper}(*)"
+    return ""
+
+
 def _split_top_level_commas(tokens: list[VqlToken]) -> list[list[VqlToken]]:
     groups: list[list[VqlToken]] = []
     cur: list[VqlToken] = []
@@ -536,7 +553,9 @@ class DenodoParser:
             fields = rename(fields, [c.name for c in declared], self.warnings.append)
         if any(f.name == "*" for f in fields):
             self.warnings.append(f"{target_id}: {WILDCARD_WARNING}")
-        columns, groups = self.context.collect(target_id, fields)
+        columns, groups = self.context.collect(
+            target_id, fields, lambda detail: self.warnings.append(f"{target_id}: {detail}")
+        )
         for src_id, maps in groups.items():
             self._add_edge(src_id, target_id, EdgeKind.DEPENDENCY, maps)
         return columns
@@ -936,7 +955,9 @@ class DenodoParser:
                     for origin in inputs
                 )
             )
-            outputs.append(Field(out_name, values))
+            heading = "" if out_name else _aggregate_heading(expr_toks)
+            formula = bool(heading) or (simple and scope.inherits_expression_name(out_name, values))
+            outputs.append(Field(out_name or heading, values, is_expression_name=formula))
         return outputs
 
     def _extract_kv_string(self, tokens: list[VqlToken], key: str) -> list[str]:

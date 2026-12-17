@@ -68,6 +68,8 @@ When a view passes through a single unchanged `SELECT *`, a later schema declara
 
 Value mappings include inputs to expressions, aggregates and window definitions. Subqueries used only to filter rows retain their object dependencies. Ordinary UNION branches are aligned by position. Provide column definitions for reliable wildcard expansion. An ambiguous field or an unresolved wildcard can leave gaps. Nested struct and array values are tracked to the top-level input column.
 
+Use explicit column aliases when names must match a specific database. A calculation without an alias gets a dialect-dependent heading or a numbered placeholder. A repeated heading gets a unique suffix so that its value inputs stay separate. A COUNT(*) result has a table dependency and no invented input column.
+
 Support varies by construct and dialect. Check parser warnings and the **Lineage coverage** dialog. A mapped link has one or more recorded column relationships. It can still omit expressions. Join keys may change which rows qualify without contributing values.
 
 ## Installation
@@ -107,7 +109,7 @@ The CLI includes downstream dependents only with `--include-dependents`. Existin
 
 HTML and JSON include the graph, source information, available SQL, object descriptions and metadata. Hiding an object in the viewer leaves it in the file. To restrict graph membership, use `--focus` with qualified IDs, `--depth`, `--no-ancestors` or `--no-descendants` when building. Check the resulting objects before sharing. A definition may refer to objects outside a focused graph.
 
-**`--structure-only`** removes source paths, definitions, descriptions, tags, folders, custom metadata and detailed warning text. Object IDs, names, types, key flags and relationships remain visible. It does not anonymize the graph. Review exported images, CSV and Mermaid separately.
+**`--structure-only`** removes source paths, definitions, descriptions, tags, folders, custom metadata and detailed warning text. It replaces formula headings marked with the optional Graph JSON field `is_expression_name` and updates both ends of their links. Object IDs, explicit names, types, key flags and relationships remain visible. It does not anonymize the graph. Review exported images, CSV and Mermaid separately.
 
 **Compare** reads a Graph JSON baseline and matches by object ID. Reports distinguish direct changes from possible object-level downstream effects. A renamed ID may appear as one removal and one addition. If either file is structure-only, the comparison uses structural fields on both sides. A comparison never checks row values or proves that a change is safe.
 

@@ -553,3 +553,105 @@ def test_dbt_manifest_handles_partial_docs_and_reverse_dependency_order(compiled
         (second, "price"),
         (first, "amount"),
     }
+
+
+@pytest.mark.parametrize(
+    "dialect", [d.value for d in SQLGLOT_DIALECT_MAP] + ["denodo", "dbt", "manifest"]
+)
+def test_anonymous_aggregates_occupy_distinct_output_slots(dialect: str) -> None:
+    graph, target = _parse(
+        dialect,
+        "SELECT COUNT(*), SUM(o.amount), MIN(o.amount), MAX(o.amount), AVG(o.amount), "
+        "COUNT(*) AS rows_seen FROM orders o",
+    )
+    columns = graph.node_map()[target].columns
+    assert len(columns) == len({c.name.lower() for c in columns}) == 6
+    assert all(c.is_expression_name for c in columns[:5])
+    assert columns[5].name == "rows_seen" and not columns[5].is_expression_name
+    # A row count depends on the table, without inventing an input column.
+    _assert_output(
+        graph,
+        target,
+        {"orders"},
+        {c.name: "orders.amount" if 1 <= i <= 4 else "" for i, c in enumerate(columns)},
+    )
+    assert not graph.warnings
+
+
+def test_duckdb_implicit_labels_keep_both_values_and_order() -> None:
+    graph = parse_sql(
+        DDL + "SELECT (amount), count(*), sum(amount), round(amount / tax, 2), "
+        "cast(amount AS decimal(15,4))/cast(tax AS decimal(15,4))*100, "
+        "substring(code,1,30) FROM orders CROSS JOIN (SELECT 'ABC' AS code) q GROUP BY ALL",
+        dialect="duckdb",
+    )
+    _assert_output(
+        graph,
+        "query::1",
+        {"orders"},
+        {
+            "amount": "orders.amount",
+            "count_star()": "",
+            "sum(amount)": "orders.amount",
+            "round((amount / tax), 2)": "orders.amount orders.tax",
+            "((CAST(amount AS DECIMAL(15, 4)) / CAST(tax AS DECIMAL(15, 4))) * 100)": "orders.amount orders.tax",
+            '"substring"(code, 1, 30)': "",
+        },
+    )
+
+
+def test_implicit_aggregate_name_can_be_read_in_a_later_statement() -> None:
+    graph = parse_sql(
+        DDL + "CREATE VIEW totals AS SELECT SUM(amount) FROM orders;"
+        'SELECT "sum(amount)" AS paid FROM totals;',
+        dialect="duckdb",
+    )
+    _assert_output(
+        graph, "query::1", {"orders", "totals"}, {"paid": "orders.amount totals.sum(amount)"}
+    )
+    assert not graph.node_map()["query::1"].columns[0].is_expression_name
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "denodo"])
+def test_duplicate_outputs_are_kept_separate_from_later_aliases(dialect: str) -> None:
+    graph, target = _parse(
+        dialect,
+        "SELECT o.tax, b.tax, o.amount AS tax_1 FROM orders o JOIN backlog b ON o.id=b.key_id",
+    )
+    _assert_output(
+        graph,
+        target,
+        {"orders", "backlog"},
+        {"tax": "orders.tax", "tax_2": "backlog.tax", "tax_1": "orders.amount"},
+    )
+    assert any("Repeated output at position 2" in message for message in graph.warnings)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "duckdb", "denodo"])
+def test_label_fallback_keeps_sensitive_literals_out_of_names(dialect: str) -> None:
+    graph, target = _parse(
+        dialect, "SELECT 'private value', amount AS expression_1, 0 AS flag FROM orders"
+    )
+    _assert_output(
+        graph,
+        target,
+        {"orders"},
+        {"expression_1_1": "", "expression_1": "orders.amount", "flag": ""},
+    )
+    assert any("Unnamed output at position 1" in message for message in graph.warnings)
+
+
+def test_explicit_output_names_override_formula_labels() -> None:
+    graph = parse_sql(
+        DDL
+        + "CREATE VIEW totals (gross, net) AS SELECT SUM(amount), SUM(amount - tax) FROM orders;"
+        "INSERT INTO totals (gross, net) SELECT amount, amount - tax FROM orders;",
+        dialect="duckdb",
+    )
+    _assert_output(
+        graph,
+        "totals",
+        {"orders"},
+        {"gross": "orders.amount", "net": "orders.amount orders.tax"},
+    )
+    assert not any(c.is_expression_name for c in graph.node_map()["totals"].columns)

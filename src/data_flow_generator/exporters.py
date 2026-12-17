@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from dataclasses import replace
 from importlib import resources
 
 from .graph import compute_stats, drop_order
@@ -14,6 +15,22 @@ def structure_only_graph(graph: DataFlowGraph) -> DataFlowGraph:
 
     Identifiers and type names remain visible. This does not anonymize the graph.
     """
+    # An unaliased heading can contain a whole calculation. Redact both ends
+    # of each mapping without changing a same-named field on an unrelated table.
+    renamed: dict[tuple[str, str], str] = {}
+    for node in graph.nodes:
+        reserved = {c.name.lower() for c in node.columns}
+        number = 0
+        for col in node.columns:
+            if col.is_expression_name:
+                number += 1
+                while f"expression_{number}" in reserved:
+                    number += 1
+                renamed[node.id, col.name.lower()] = f"expression_{number}"
+
+    def heading(node_id: str, name: str) -> str:
+        return renamed.get((node_id, name.lower()), name)
+
     result = DataFlowGraph(
         source="DataFlow (structure only)",
         version=graph.version,
@@ -29,11 +46,29 @@ def structure_only_graph(graph: DataFlowGraph) -> DataFlowGraph:
                 type=n.type,
                 database=n.database,
                 schema=n.schema,
-                columns=[ColumnInfo(c.name, c.data_type, c.is_pk, c.is_fk) for c in n.columns],
+                columns=[
+                    ColumnInfo(heading(n.id, c.name), c.data_type, c.is_pk, c.is_fk)
+                    for c in n.columns
+                ],
             )
             for n in graph.nodes
         ],
-        edges=[Edge(e.source, e.target, e.kind, list(e.column_lineage)) for e in graph.edges],
+        edges=[
+            Edge(
+                e.source,
+                e.target,
+                e.kind,
+                [
+                    replace(
+                        m,
+                        source_column=heading(e.source, m.source_column),
+                        target_column=heading(e.target, m.target_column),
+                    )
+                    for m in e.column_lineage
+                ],
+            )
+            for e in graph.edges
+        ],
     )
     result.stats = compute_stats(result)
     return result

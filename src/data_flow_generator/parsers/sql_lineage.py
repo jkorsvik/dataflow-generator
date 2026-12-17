@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from ..models import EdgeKind, Node, NodeType, merge_columns
 from .projection import (
@@ -29,6 +30,65 @@ _EXCEPT = "except_" if "except_" in exp.Star.arg_types else "except"
 _QUERIES = (exp.Select, exp.SetOperation, exp.Subquery)
 
 
+def _duckdb_label(expression: exp.Expression) -> str:
+    """DuckDB displays parenthesized operators and internal names for some functions."""
+    root = expression.copy()
+    for part in reversed(list(root.walk())):
+        replacement: exp.Expression
+        if isinstance(part, exp.Binary) and not isinstance(part.parent, exp.Paren):
+            replacement = exp.Paren(this=part.copy())
+        elif isinstance(part, exp.Count) and isinstance(part.this, exp.Star):
+            replacement = exp.Anonymous(this="count_star")
+        elif isinstance(part, exp.Substring):
+            replacement = exp.Anonymous(
+                this=exp.to_identifier("substring", quoted=True),
+                expressions=[a.copy() for a in part.iter_expressions()],
+            )
+        else:
+            continue
+        if part is root:
+            root = replacement
+        else:
+            part.replace(replacement)
+    return root.sql(dialect="duckdb", comments=False, normalize_functions="lower")
+
+
+def _output_name(expression: exp.Expression, dialect: str | None) -> str:
+    """Keep aliases and direct names. Give an anonymous calculation its own output.
+
+    SQLGlot's alias_or_name can be the star in COUNT(*) or a string literal.
+    Neither is a field name. Use a positional label for subqueries, sensitive
+    literals and complex expressions instead of copying SQL into an identifier.
+    """
+    if isinstance(expression, exp.Alias):
+        return expression.alias
+    if isinstance(expression, exp.Column):
+        return expression.name
+    if (
+        dialect in ("postgres", "redshift")
+        and isinstance(expression, exp.Func)
+        and not isinstance(expression, exp.Cast)
+    ):
+        return (
+            expression.name
+            if isinstance(expression, exp.Anonymous)
+            else expression.sql_name().lower()
+        )
+    for i, part in enumerate(expression.walk()):
+        if i >= 64 or isinstance(part, (*_QUERIES, exp.Parameter, exp.Placeholder)):
+            return ""
+        if isinstance(part, exp.Literal) and part.is_string:
+            return ""
+    try:
+        if dialect == "duckdb":
+            label = _duckdb_label(expression)
+        else:
+            label = expression.sql(dialect=dialect, comments=False)
+    except (SqlglotError, ValueError, TypeError, NotImplementedError):
+        return ""
+    return label if len(label) <= 128 and "'" not in label and "\n" not in label else ""
+
+
 class QueryLineage:
     """Record table reads immediately. Publish field mappings once per target."""
 
@@ -42,7 +102,7 @@ class QueryLineage:
 
     def _publish(self, fields: list[Field], names: list[str] | None = None) -> None:
         columns, groups = self.parser.context.collect(
-            self.target, rename(fields, names or [], self._warn)
+            self.target, rename(fields, names or [], self._warn), self._warn
         )
         self.node.columns = merge_columns(self.node.columns, columns)
         for src_id, maps in groups.items():
@@ -199,7 +259,9 @@ class QueryLineage:
                             self._query(part, ctes, scope)
 
     def _value(self, expression: exp.Expression, scope: Scope, ctes: dict[str, str]) -> Field:
-        expr = expression.this if isinstance(expression, exp.Alias) else expression
+        while isinstance(expression, exp.Paren):
+            expression = expression.this
+        expr = (expression.this if isinstance(expression, exp.Alias) else expression).unnest()
         inputs: list[Origin] = []
         aggregate = False
         # A nested SELECT owns its own names, aggregation and predicates.
@@ -238,10 +300,13 @@ class QueryLineage:
                 for src in inputs
             )
         )
-        name = expression.alias_or_name or ""
-        if not name and len(unique) == 1:
-            name = unique[0].column
-        return Field(name, unique)
+        name = _output_name(expression, self.parser.sqlglot_dialect)
+        formula = (
+            scope.inherits_expression_name(name, unique)
+            if isinstance(expression, exp.Column)
+            else bool(name) and not isinstance(expression, exp.Alias)
+        )
+        return Field(name, unique, is_expression_name=formula)
 
     def _expand(
         self, star: exp.Star, table: str, scope: Scope, ctes: dict[str, str]
@@ -262,7 +327,11 @@ class QueryLineage:
             key = original.name.lower()
             if key not in excluded:
                 value = replacements.get(key, original)
-                result.append(replace(value, name=renames[key]) if key in renames else value)
+                result.append(
+                    replace(value, name=renames[key], is_expression_name=False)
+                    if key in renames
+                    else value
+                )
         return result
 
     def _set(
@@ -324,7 +393,7 @@ class QueryLineage:
         for assignment in update.expressions:
             if isinstance(assignment, exp.EQ) and isinstance(assignment.this, exp.Column):
                 src = self._value(assignment.expression, scope, ctes)
-                fields.append(replace(src, name=assignment.this.name))
+                fields.append(replace(src, name=assignment.this.name, is_expression_name=False))
         self._publish(fields)
 
     def modify(self, statement: exp.Update | exp.Merge | exp.Delete) -> None:

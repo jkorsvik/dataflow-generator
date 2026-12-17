@@ -37,6 +37,7 @@ class Field:
     name: str
     inputs: tuple[Origin, ...] = ()
     data_type: str = ""
+    is_expression_name: bool = False
 
 
 def rename(fields: list[Field], names: list[str], warn: Callable[[str], None]) -> list[Field]:
@@ -47,7 +48,10 @@ def rename(fields: list[Field], names: list[str], warn: Callable[[str], None]) -
     if len(names) > len(fields) or any(f.name == "*" for f in fields):
         warn("Output names could not be aligned. Check wildcard expansion.")
         return [Field(name) for name in names]
-    return [replace(f, name=names[i]) if i < len(names) else f for i, f in enumerate(fields)]
+    return [
+        replace(f, name=names[i], is_expression_name=False) if i < len(names) else f
+        for i, f in enumerate(fields)
+    ]
 
 
 def union(
@@ -90,7 +94,7 @@ class ProjectionContext:
         )
 
     def collect(
-        self, target: str, fields: list[Field]
+        self, target: str, fields: list[Field], warn: Callable[[str], None]
     ) -> tuple[list[ColumnInfo], dict[str, list[ColumnMapping]]]:
         """Group final mappings by source and remember pass-throughs for a second pass."""
         if len(fields) == 1 and fields[0].name == "*" and len(fields[0].inputs) == 1:
@@ -101,12 +105,32 @@ class ProjectionContext:
             self.stars.pop(target, None)
         columns: list[ColumnInfo] = []
         groups: dict[str, list[ColumnMapping]] = defaultdict(list)
-        for value in fields:
-            if not value.name or value.name == "*":
+        # A graph addresses a field by name. Never merge repeated SELECT slots,
+        # and never let a generated label steal the name of a later alias.
+        reserved = {f.name.lower() for f in fields if f.name}
+        seen: set[str] = set()
+        suffixes: dict[str, int] = defaultdict(int)
+        for position, value in enumerate(fields, 1):
+            if value.name == "*":
                 continue
-            columns.append(ColumnInfo(value.name, value.data_type))
+            base = value.name or f"expression_{position}"
+            key = base.lower()
+            name = base
+            if key in seen or (not value.name and key in reserved):
+                while name.lower() in reserved or name.lower() in seen:
+                    suffixes[key] += 1
+                    name = f"{base}_{suffixes[key]}"
+            if name != value.name:
+                reason = "Repeated" if value.name else "Unnamed"
+                warn(
+                    f"{reason} output at position {position}. Showing {name}. Add an explicit alias."
+                )
+            seen.add(name.lower())
+            columns.append(
+                ColumnInfo(name, value.data_type, is_expression_name=value.is_expression_name)
+            )
             for src in value.inputs:
-                groups[src.node].append(ColumnMapping(src.column, value.name, src.transform))
+                groups[src.node].append(ColumnMapping(src.column, name, src.transform))
         return columns, groups
 
     def resolve(
@@ -136,7 +160,8 @@ class ProjectionContext:
             for child in children[parent]:
                 if child not in complete:
                     nodes[child].columns = [
-                        ColumnInfo(c.name, c.data_type) for c in nodes[parent].columns
+                        ColumnInfo(c.name, c.data_type, is_expression_name=c.is_expression_name)
+                        for c in nodes[parent].columns
                     ]
                     complete.add(child)
                     forward.append(child)
@@ -178,7 +203,10 @@ class ProjectionContext:
 
 
 def table_fields(node: Node) -> list[Field]:
-    return [Field(col.name, (Origin(node.id, col.name),), col.data_type) for col in node.columns]
+    return [
+        Field(col.name, (Origin(node.id, col.name),), col.data_type, col.is_expression_name)
+        for col in node.columns
+    ]
 
 
 @dataclass(slots=True)
@@ -247,6 +275,14 @@ class Scope:
         if self.parent:
             return self.parent.resolve(name, prefix)
         return ()
+
+    def inherits_expression_name(self, name: str, inputs: tuple[Origin, ...]) -> bool:
+        """A quoted reference can re-use an implicit formula as its output heading."""
+        return any(
+            field.is_expression_name and field.inputs == inputs
+            for source in self.sources
+            for field in source.index.get(name.lower(), [])
+        )
 
     def expand(self, table: str = "") -> list[Field]:
         fields = [] if table else list(self.using.values())

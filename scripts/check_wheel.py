@@ -131,6 +131,43 @@ def check(folder: Path, *, fast: bool, dist: Path | None, tag: str | None) -> No
     )
     assert decoded["dialect"] == "tsql"
     assert decoded["edges"][0]["column_lineage"][0]["source_column"] == "beløp"
+    anonymous = folder / "calculations.sql"
+    anonymous.write_text(
+        "SELECT COUNT(*), SUM(amount), MAX(amount), 'private example' FROM sales;",
+        encoding="utf-8",
+    )
+
+    def calculations(*options: str) -> str:
+        return subprocess.check_output(
+            [
+                cli,
+                "build",
+                anonymous,
+                "--dialect",
+                "duckdb",
+                "--format",
+                "json",
+                "-o",
+                "-",
+                *options,
+            ],
+            cwd=folder,
+            env=env,
+            encoding="utf-8",
+        )
+
+    raw_calculations = json.loads(calculations())
+    query = next(n for n in raw_calculations["nodes"] if n["id"] == "query::1")
+    assert [c["name"] for c in query["columns"]] == [
+        "count_star()",
+        "sum(amount)",
+        "max(amount)",
+        "expression_4",
+    ]
+    assert len(raw_calculations["edges"][0]["column_lineage"]) == 2
+    shared = calculations("--structure-only")
+    assert all(term not in shared for term in ("private example", "sum(amount)", "max(amount)"))
+    assert len(json.loads(shared)["edges"][0]["column_lineage"]) == 2
     target = "gold.mv_daily_gmv"
     trace = run("columns", target, "gmv_usd")
     assert "gold.fct_orders.amount_usd --[aggregation]--> gold.mv_daily_gmv.gmv_usd" in trace

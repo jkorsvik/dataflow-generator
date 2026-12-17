@@ -156,3 +156,51 @@ def test_script_preview_handles_unusual_names_and_single_line_comments() -> None
     skipped = generate_drop_script(graph, [node.id])
     assert "manual review" in skipped
     assert all(line.startswith("-- ") for line in skipped.splitlines())
+
+
+def test_structure_only_replaces_calculated_headings_and_mapping_endpoints() -> None:
+    sql = (
+        "CREATE TABLE sales(amount INT, expression_1 INT);"
+        "CREATE VIEW totals AS SELECT expression_1, SUM(amount * 29), 'private value' "
+        "FROM sales GROUP BY expression_1;"
+        "CREATE VIEW public_totals AS SELECT * FROM totals;"
+        'CREATE VIEW indirect AS SELECT "sum((amount * 29))" FROM public_totals;'
+        'SELECT "sum((amount * 29))" AS combined FROM indirect;'
+    )
+    original = parse_sql(sql, dialect="duckdb")
+    restored = parse_sql(original.to_json(), source_name="review.json")
+    assert restored.node_map()["totals"].columns[1].is_expression_name
+    stripped = structure_only_graph(restored)
+    export = stripped.to_json()
+    assert "private value" not in export
+    assert "amount * 29" not in export
+    assert "is_expression_name" not in export
+    assert "amount * 29" in restored.to_json()
+    for name in ("totals", "public_totals"):
+        assert [c.name for c in stripped.node_map()[name].columns] == [
+            "expression_1",
+            "expression_2",
+            "expression_3",
+        ]
+    assert ColumnMapping("amount", "expression_2", "aggregation") in next(
+        e.column_lineage for e in stripped.edges if e.source == "sales"
+    )
+    assert ColumnMapping("expression_2", "expression_2", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "totals"
+    )
+    assert ColumnMapping("expression_2", "expression_1", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "public_totals"
+    )
+    assert ColumnMapping("expression_1", "combined", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "indirect"
+    )
+
+
+def test_structure_only_keeps_unrelated_same_named_column() -> None:
+    graph = parse_sql(
+        'CREATE TABLE goods ("sum" INT);SELECT sum(price) FROM orders;',
+        dialect="postgres",
+    )
+    result = structure_only_graph(graph)
+    assert result.node_map()["goods"].columns[0].name == "sum"
+    assert result.node_map()["query::1"].columns[0].name == "expression_1"

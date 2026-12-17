@@ -53,6 +53,7 @@ def parse_snapshot(data: dict[str, Any]) -> DataFlowGraph:
                 or not isinstance(column.get("description", ""), str)
                 or not isinstance(column.get("is_pk", False), bool)
                 or not isinstance(column.get("is_fk", False), bool)
+                or not isinstance(column.get("is_expression_name", False), bool)
             ):
                 raise InvalidSQLError("The graph contains an invalid column.")
 
