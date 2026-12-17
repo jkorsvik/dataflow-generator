@@ -185,7 +185,9 @@ A manual run of **Publish Python Package** builds and tests the distributions, a
 
 Maintainers can opt into `preflight` on `main` or a stable tag. This signs GitHub build provenance for the wheel, source archive and Windows ZIP, verifies the three digests and runs `uv publish --trusted-publishing always --dry-run` in the production environment. It checks the PyPI identity without uploading distributions. Only a published stable GitHub release triggers the PyPI upload.
 
-To verify any GitHub release file, use `gh attestation verify` as in the Windows example. The workflow saves `SHA256SUMS.txt` and `provenance.jsonl` in **DataFlow-Provenance**. A SHA-256 checksum alone cannot establish the publisher’s identity.
+To stage GitHub downloads, run the preflight on the stable tag and create a draft for that tag with the full source commit as the target. Run **Stage verified release files** on `main` with the numeric draft ID and preflight run ID. It verifies the three files and attaches them with their checksums and signed bundle. It leaves matching assets in place and stops on a digest mismatch. Review the five assets before publishing the draft. Staging has no PyPI credentials and cannot trigger a PyPI upload.
+
+To verify the wheel, source archive or Windows ZIP, use `gh attestation verify` as in the Windows example. The workflow saves `SHA256SUMS.txt` and `provenance.jsonl` in **DataFlow-Provenance**. A SHA-256 checksum alone cannot establish the publisher’s identity.
 
 A stable GitHub release uses the same wheel and source archive tested in CI. PyPA’s publishing action requests [PEP 740 attestations](https://docs.pypi.org/attestations/) for both. A separate read-only job checks the PyPI publisher record and verifies the signatures, repository, workflow, tag, commit and file digests against the tested artifacts. To repeat that check, extract the corresponding **DataFlow-Python** artifact into a clean directory and use the tag and full source commit from the release run.
 

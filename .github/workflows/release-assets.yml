@@ -1,0 +1,113 @@
+name: Stage verified release files
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        description: Numeric ID of the existing draft release targeting a full commit SHA
+        required: true
+        type: string
+      build_id:
+        description: Run ID of the successful Publish Python Package preflight on the same stable tag
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  stage:
+    if: github.repository == 'jkorsvik/dataflow-generator' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      DRAFT: ${{ inputs.draft_id }}
+      BUILD: ${{ inputs.build_id }}
+    steps:
+      - name: Match the stable tag, draft and successful preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$DRAFT" =~ ^[0-9]+$ && "$BUILD" =~ ^[0-9]+$ ]]
+          repo="$GITHUB_REPOSITORY"
+          draft=$(gh api "repos/$repo/releases/$DRAFT")
+          jq -e '.draft and (.prerelease == false)' <<< "$draft"
+          tag=$(jq -r '.tag_name' <<< "$draft")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(gh api "repos/$repo/commits/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$(jq -r .target_commitish <<< "$draft")" ]]
+          gh api "repos/$repo/actions/runs/$BUILD" |
+            jq -e --arg tag "$tag" --arg sha "$commit" --arg repo "$repo" '
+              .head_repository.full_name == $repo and .head_sha == $sha and
+              .head_branch == $tag and .path == ".github/workflows/publish.yml" and
+              .event == "workflow_dispatch" and .conclusion == "success"'
+          printf 'TAG=%s\nCOMMIT=%s\n' "$tag" "$commit" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Python
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Generator-Windows-x64.zip
+          path: dist
+          skip-decompress: true
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Provenance
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_id }}
+
+      - name: Verify the signed files and attach them without publishing or replacing assets
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          version=${TAG#v}
+          files=("data_flow_generator-$version-py3-none-any.whl" "data_flow_generator-$version.tar.gz" "DataFlow-Generator-Windows-x64.zip")
+          for file in "${files[@]}" SHA256SUMS.txt provenance.jsonl; do
+            [[ -f "$file" && ! -L "$file" ]]
+          done
+          sha256sum -- "${files[@]}" | cmp - SHA256SUMS.txt
+          for file in "${files[@]}"; do
+            gh attestation verify "$file" --bundle provenance.jsonl --repo "$repo" \
+              --signer-workflow "$repo/.github/workflows/publish.yml" \
+              --source-digest "$COMMIT" --source-ref "refs/tags/$TAG" --deny-self-hosted-runners --format json |
+              jq -e --arg run "https://github.com/$repo/actions/runs/$BUILD/attempts/" \
+                'any(.[]; .verificationResult.statement.predicate.runDetails.metadata.invocationId | startswith($run))'
+          done
+          files+=(SHA256SUMS.txt provenance.jsonl)
+          draft=$(gh api "repos/$repo/releases/$DRAFT")
+          jq -e --arg tag "$TAG" --arg sha "$COMMIT" '
+            .draft and (.prerelease == false) and .tag_name == $tag and .target_commitish == $sha' <<< "$draft"
+          missing=()
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            existing=$(jq -r --arg f "$file" '.assets[] | select(.name == $f) | .digest' <<< "$draft")
+            if [[ -n "$existing" ]]; then
+              [[ "$existing" == "$digest" ]]
+            else
+              missing+=("$file")
+            fi
+          done
+          [[ $(jq '.assets | length' <<< "$draft") == $((5 - ${#missing[@]})) ]]
+          for file in "${missing[@]}"; do
+            gh release upload "$TAG" "$file" --repo "$repo"
+          done
+          gh api "repos/$repo/releases/$DRAFT" > "$RUNNER_TEMP/draft.json"
+          jq -e '.draft and (.assets | length == 5)' "$RUNNER_TEMP/draft.json"
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg f "$file" --arg d "$digest" \
+              'any(.assets[]; .name == $f and .state == "uploaded" and .digest == $d)' "$RUNNER_TEMP/draft.json"
+          done
