@@ -85,10 +85,11 @@ def build(wheel: Path, dest: Path) -> str:
         'if not "%~1"=="--ci" pause\r\nexit /b %result%\r\n'
     ).encode()
     files["Read me.txt"] = (
-        b"DataFlow Generator for Windows x64\r\n\r\n"
+        f"DataFlow Generator {VERSION} for Windows x64\r\n\r\n".encode()
+        + b"Keep the runtime and the command files together. "
         b"Extract the entire folder. Double-click Check sample.cmd to create or replace "
-        b"sample-report.html here. Expect 19 objects, 20 links and six column mappings.\r\n"
-        b"Open sample-report.html and search for gmv_usd. Expand Aggregation to see the SQL.\r\n\r\n"
+        b"sample-report.html here. Expect 19 objects and 20 links.\r\n"
+        b"Open sample-report.html and trace gmv_usd. Expect six steps. Expand Aggregation to see the SQL.\r\n\r\n"
         b"To check a UNION and a filter, run this in PowerShell.\r\n"
         b".\\dataflow.cmd columns revenue_union.sql daily_revenue revenue\r\n"
         b"Expect four steps to gross_amount, discount and subtotal. Refunds only filter rows.\r\n\r\n"

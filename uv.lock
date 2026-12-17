@@ -52,7 +52,7 @@ wheels = [
 
 [[package]]
 name = "data-flow-generator"
-version = "1.2.0rc2"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "pyyaml" },

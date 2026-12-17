@@ -4,6 +4,12 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      preflight:
+        description: "Sign and verify build provenance and check PyPI authentication without uploading (main or stable tag)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -12,11 +18,90 @@ jobs:
   verify:
     uses: ./.github/workflows/ci.yml
 
+  attest:
+    # Manual attestations are opt-in and restricted to the release tag or main.
+    if: >-
+      github.repository == 'jkorsvik/dataflow-generator' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.preflight &&
+        github.ref == 'refs/heads/main') ||
+       (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') &&
+        !contains(github.ref_name, '-') &&
+        ((github.event_name == 'release' && !github.event.release.prerelease) ||
+         (github.event_name == 'workflow_dispatch' && inputs.preflight))))
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Python
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Generator-Windows-x64.zip
+          path: dist
+          skip-decompress: true
+      - name: Identify the three platform-tested files
+        working-directory: dist
+        shell: bash
+        run: |
+          files=(data_flow_generator-*.whl data_flow_generator-*.tar.gz DataFlow-Generator-Windows-x64.zip)
+          test "${#files[@]}" -eq 3
+          sha256sum -- "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Sign GitHub build provenance
+        id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
+      - name: Verify signatures against this workflow, source revision and ref
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" provenance.jsonl
+          for file in *.whl *.tar.gz *.zip; do
+            gh attestation verify "$file" --bundle provenance.jsonl --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish.yml" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DataFlow-Provenance
+          path: |
+            dist/SHA256SUMS.txt
+            dist/provenance.jsonl
+          if-no-files-found: error
+
+  check-publisher:
+    if: github.event_name == 'workflow_dispatch' && inputs.preflight
+    needs: attest
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.9"
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DataFlow-Python
+          path: dist
+      - name: Check PyPI Trusted Publishing without uploading
+        run: uv publish --no-config --trusted-publishing always --dry-run dist/*.whl dist/*.tar.gz
+
   publish:
     if: >-
       github.repository == 'jkorsvik/dataflow-generator' && github.event_name == 'release' &&
       github.ref_type == 'tag' && !github.event.release.prerelease && !contains(github.ref_name, '-')
-    needs: verify
+    needs: attest
     runs-on: ubuntu-24.04
     environment:
       name: production

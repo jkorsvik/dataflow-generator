@@ -30,7 +30,7 @@ from .models import (
 )
 from .parsers import parse, parse_directory, parse_file, parse_sql
 
-__version__ = "1.2.0rc2"
+__version__ = "1.2.0"
 
 __all__ = [
     "ColumnInfo",
