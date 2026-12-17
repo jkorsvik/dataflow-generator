@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .dialect import detect_dialect
-from .exporters import generate_drop_script, render_html, render_mermaid
+from .exporters import generate_drop_script, render_html, render_mermaid, structure_only_graph
 from .graph import (
     ancestors,
     apply_main_db,
@@ -30,7 +30,7 @@ from .models import (
 )
 from .parsers import parse, parse_directory, parse_file, parse_sql
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "ColumnInfo",
@@ -60,6 +60,7 @@ __all__ = [
     "paths_between",
     "render_html",
     "render_mermaid",
+    "structure_only_graph",
     "resolve_node_ids",
     "topological_order",
     "trace_column_lineage",

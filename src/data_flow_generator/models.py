@@ -87,6 +87,8 @@ class ColumnInfo:
     is_pk: bool = False
     is_fk: bool = False
     description: str = ""
+    # Some SQL engines use a formula as an unaliased column's heading.
+    is_expression_name: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +97,7 @@ class ColumnInfo:
             "is_pk": self.is_pk,
             "is_fk": self.is_fk,
             "description": self.description,
+            **({"is_expression_name": True} if self.is_expression_name else {}),
         }
 
     @classmethod
@@ -104,11 +107,12 @@ class ColumnInfo:
             data_type=str(data.get("data_type") or ""),
             is_pk=bool(data.get("is_pk", False)),
             is_fk=bool(data.get("is_fk", False)),
+            is_expression_name=bool(data.get("is_expression_name", False)),
             description=str(data.get("description") or ""),
         )
 
 
-VALID_TRANSFORMS = frozenset({"direct", "expression", "aggregation", "join_key"})
+VALID_TRANSFORMS = frozenset({"direct", "expression", "aggregation", "join_key", "unknown"})
 
 
 @dataclass(slots=True, frozen=True)
@@ -117,21 +121,24 @@ class ColumnMapping:
     target_column: str
     transform: str = "direct"
 
+    def __post_init__(self) -> None:
+        # A vendor-specific expression is not evidence of a direct value copy.
+        if self.transform not in VALID_TRANSFORMS:
+            object.__setattr__(self, "transform", "unknown")
+
     def to_dict(self) -> dict[str, str]:
         return {
             "source_column": self.source_column,
             "target_column": self.target_column,
-            "transform": self.transform if self.transform in VALID_TRANSFORMS else "direct",
+            "transform": self.transform,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ColumnMapping:
-        raw_tx = str(data.get("transform") or "direct")
-        tx = raw_tx if raw_tx in VALID_TRANSFORMS else "direct"
         return cls(
             source_column=str(data["source_column"]),
             target_column=str(data["target_column"]),
-            transform=tx,
+            transform=str(data.get("transform") or "direct"),
         )
 
 
@@ -153,6 +160,7 @@ def merge_columns(existing: list[ColumnInfo], incoming: list[ColumnInfo]) -> lis
                 data_type=prev.data_type or col.data_type,
                 is_pk=prev.is_pk or col.is_pk,
                 is_fk=prev.is_fk or col.is_fk,
+                is_expression_name=prev.is_expression_name or col.is_expression_name,
                 description=prev.description or col.description,
             )
     return [merged[k] for k in ordered_keys]

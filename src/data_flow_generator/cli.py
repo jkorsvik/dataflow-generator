@@ -7,17 +7,19 @@ import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 
-from .exporters import generate_drop_script, render_html, render_mermaid
+from . import __version__
+from .exporters import generate_drop_script, render_html, render_mermaid, structure_only_graph
 from .graph import (
     ancestors,
     apply_main_db,
     descendants,
     focused_subgraph,
+    resolve_drop_targets,
     resolve_node_ids,
     trace_column_lineage,
     without_orphans,
 )
-from .models import DataFlowGraph, Dialect, InvalidSQLError
+from .models import DataFlowGraph, Dialect
 from .parsers import parse
 
 DIALECT_CHOICES = [d.value for d in Dialect]
@@ -31,11 +33,18 @@ def _default_output_path(input_arg: str, fmt: str) -> Path:
     return Path.cwd() / f"{stem}_dataflow{ext}"
 
 
+def _write_output(source: str, output: Path, content: str) -> None:
+    if output.exists() and output.samefile(source):
+        raise ValueError("Choose a different output file to keep your input intact.")
+    output.write_text(content, encoding="utf-8")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dataflow",
         description="Analyze and visualize data lineage for SQL, Denodo VQL, and dbt.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # build
@@ -57,6 +66,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["html", "json", "mermaid"],
         default="html",
         help="Output format (default: html).",
+    )
+    p_build.add_argument(
+        "--structure-only",
+        action="store_true",
+        help="Omit SQL, source paths and descriptive metadata. Names and links remain visible.",
     )
     p_build.add_argument(
         "--focus", nargs="+", dest="focus_nodes", help="Focus lineage on specified node(s)."
@@ -123,11 +137,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_drop.add_argument("nodes", nargs="+", help="Target node(s) to drop.")
     p_drop.add_argument("--dialect", choices=DIALECT_CHOICES, default="auto")
     p_drop.add_argument("--cascade", action="store_true", help="Append CASCADE where supported.")
-    p_drop.add_argument(
-        "--no-dependents",
+    scope = p_drop.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--include-dependents",
         action="store_true",
+        help="Also emit statements for downstream objects.",
+    )
+    scope.add_argument(
+        "--no-dependents",
+        action="store_false",
+        dest="include_dependents",
         help="Drop only the named target(s) without dependents.",
     )
+    p_drop.set_defaults(include_dependents=False)
     p_drop.add_argument("-o", "--output", help="Write DROP script to file instead of stdout.")
 
     return parser
@@ -138,7 +160,7 @@ def _normalize_argv(argv: Sequence[str]) -> list[str]:
     if not args:
         return ["--help"]
     first = args[0]
-    if first in {"-h", "--help"} or first in SUBCOMMANDS:
+    if first in {"-h", "--help", "--version"} or first in SUBCOMMANDS:
         return args
     if first.startswith("-"):
         # Support legacy `-m path ...`
@@ -171,6 +193,9 @@ def _run_build(ns: argparse.Namespace) -> int:
     if ns.no_orphans:
         graph = without_orphans(graph)
 
+    if ns.structure_only:
+        graph = structure_only_graph(graph)
+
     if ns.format == "json":
         content = graph.to_json(indent=2)
     elif ns.format == "mermaid":
@@ -189,7 +214,7 @@ def _run_build(ns: argparse.Namespace) -> int:
     else:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    out_path.write_text(content, encoding="utf-8")
+    _write_output(input_path, out_path, content)
     print(
         f"Generated {ns.format.upper()} ({graph.stats.node_count} nodes, {graph.stats.edge_count} edges) -> {out_path.resolve()}"
     )
@@ -298,7 +323,7 @@ def _run_columns(ns: argparse.Namespace) -> int:
 
 def _run_drop_script(ns: argparse.Namespace) -> int:
     graph = parse(ns.input, dialect=ns.dialect)
-    resolved, missing = resolve_node_ids(graph, ns.nodes)
+    resolved, missing = resolve_drop_targets(graph, ns.nodes)
     if missing:
         print(f"Warning: unresolved target(s): {', '.join(missing)}", file=sys.stderr)
     if not resolved:
@@ -308,13 +333,13 @@ def _run_drop_script(ns: argparse.Namespace) -> int:
         graph,
         resolved,
         cascade=ns.cascade,
-        include_dependents=not ns.no_dependents,
+        include_dependents=ns.include_dependents,
         dialect=out_dialect,
     )
-    if ns.output:
+    if ns.output and ns.output != "-":
         out_path = Path(ns.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(script + "\n", encoding="utf-8")
+        _write_output(ns.input, out_path, script + "\n")
         print(f"Wrote DROP script -> {out_path.resolve()}")
     else:
         print(script)
@@ -336,7 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_columns(ns)
         if ns.command == "drop-script":
             return _run_drop_script(ns)
-    except (FileNotFoundError, NotADirectoryError, InvalidSQLError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

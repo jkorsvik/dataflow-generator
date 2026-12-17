@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from .models import Dialect
+from .source_text import read_source
 
 EXTENSION_MAP: dict[str, Dialect] = {
     ".vql": Dialect.DENODO,
@@ -40,7 +41,8 @@ HEADER_PATTERNS: tuple[tuple[Dialect, re.Pattern[str]], ...] = (
     (
         Dialect.SNOWFLAKE,
         re.compile(
-            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?DYNAMIC\s+TABLE\b|\bWAREHOUSE\s*=", re.IGNORECASE
+            r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DYNAMIC\s+TABLE|SECURE\s+VIEW)\b|\bTIMESTAMP_NTZ\b|\bWAREHOUSE\s*=",
+            re.IGNORECASE,
         ),
     ),
     (
@@ -160,6 +162,10 @@ def is_dbt_manifest(content: str) -> bool:
         data = json.loads(content)
     except json.JSONDecodeError:
         return False
+    return is_dbt_document(data)
+
+
+def is_dbt_document(data: object) -> bool:
     if not isinstance(data, dict):
         return False
     meta = data.get("metadata")
@@ -194,8 +200,8 @@ def detect_dialect(source: str | Path | None = None, content: str | None = None)
 
         if content is None and path.is_file():
             try:
-                content = path.read_text(encoding="utf-8", errors="ignore")[:65_536]
-            except OSError:
+                content = read_source(path)[:65_536]
+            except (OSError, ValueError):
                 content = ""
 
         if ext == ".json" and content and is_dbt_manifest(content):

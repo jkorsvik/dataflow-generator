@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "data-flow-generator"
-version = "1.1.0"
+version = "1.2.0"
 description = "Interactive data lineage visualization and DROP-impact analyzer for SQL, Denodo VQL, and dbt"
 readme = "README.md"
 license = { text = "MIT" }
@@ -17,6 +17,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Database",
     "Topic :: Software Development :: Documentation",
 ]
@@ -31,9 +33,12 @@ keywords = [
     "diagram",
 ]
 dependencies = [
-    "sqlglot[rs]>=26.16.0",
+    "sqlglot>=26.16.3,<31",
     "pyyaml>=6.0.2",
 ]
+
+[project.optional-dependencies]
+fast = ["sqlglot[c]>=30.40.0,<31"]
 
 [project.scripts]
 dataflow = "data_flow_generator.cli:main"
@@ -42,6 +47,8 @@ data-flow-generator = "data_flow_generator.cli:main"
 data-flow-command = "data_flow_generator.cli:main"
 
 [project.urls]
+Changelog = "https://github.com/jkorsvik/dataflow-generator/blob/main/CHANGELOG.md"
+Releases = "https://github.com/jkorsvik/dataflow-generator/releases"
 Homepage = "https://github.com/jkorsvik/dataflow-generator"
 Repository = "https://github.com/jkorsvik/dataflow-generator"
 Documentation = "https://github.com/jkorsvik/dataflow-generator/blob/main/README.md"
@@ -49,7 +56,7 @@ Documentation = "https://github.com/jkorsvik/dataflow-generator/blob/main/README
 [dependency-groups]
 dev = [
     "mypy>=1.15.0",
-    "pytest>=8.3.5",
+    "pytest>=9.0.3",
     "pytest-cov>=6.0.0",
     "ruff>=0.9.0",
     "types-pyyaml>=6.0.12",

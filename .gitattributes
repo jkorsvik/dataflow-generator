@@ -1,0 +1,4 @@
+# Keep the embedded UTF-8 viewer byte-identical on Windows and Linux.
+* text=auto eol=lf
+*.whl binary
+*.gz binary

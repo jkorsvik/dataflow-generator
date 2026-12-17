@@ -3,16 +3,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..dialect import detect_dialect, is_dbt_manifest
+from ..dialect import detect_dialect, is_dbt_document
 from ..models import DataFlowGraph, Dialect, InvalidSQLError
+from ..source_text import read_source
 from .dbt import parse_dbt_manifest, parse_dbt_project, parse_dbt_sql
-from .denodo import parse_denodo
-from .sql import parse_sql_ast
+from .denodo import DenodoParser, parse_denodo
+from .projection import ProjectionContext
+from .snapshots import parse_snapshot
+from .sql import SqlAstParser, parse_sql_ast
 
 SUPPORTED_DIR_EXTENSIONS = frozenset(
     {".sql", ".vql", ".ddl", ".psql", ".pgdump", ".tsql", ".ora", ".bq", ".hql", ".ch"}
 )
-GRAPH_VERSIONS = frozenset({"2.0", "2.1"})
 
 
 def _coerce_dialect(dialect: Dialect | str | None) -> Dialect:
@@ -32,32 +34,45 @@ def parse_sql(
     source_name: str = "",
 ) -> DataFlowGraph:
     """Parse raw SQL, Denodo VQL, dbt SQL, or JSON content into a DataFlowGraph."""
+    return _parse_document(sql, dialect, source_name, None)
+
+
+def _parse_document(
+    sql: str, dialect: Dialect | str | None, source_name: str, context: ProjectionContext | None
+) -> DataFlowGraph:
+    sql = sql.removeprefix("\ufeff")
     if not sql or not sql.strip():
         raise InvalidSQLError("Input SQL/VQL/dbt content is empty.")
 
     resolved_dialect = _coerce_dialect(dialect)
     stripped = sql.lstrip()
 
-    # Check JSON (DataFlowGraph v2.x or dbt manifest.json)
-    if stripped.startswith("{"):
+    # A dbt model starting with Jinja isn't a JSON document.
+    json_file = source_name.lower().endswith(".json")
+    if json_file or stripped.startswith("{"):
         try:
             data = json.loads(sql)
+        except json.JSONDecodeError as exc:
+            if json_file or stripped[1:].lstrip().startswith('"'):
+                raise InvalidSQLError(
+                    f"Invalid JSON at line {exc.lineno}, column {exc.colno}."
+                ) from exc
+        else:
             if isinstance(data, dict):
-                if data.get("version") in GRAPH_VERSIONS and "nodes" in data and "edges" in data:
-                    return DataFlowGraph.from_dict(data)
-                if is_dbt_manifest(sql):
+                if "version" in data and "nodes" in data and "edges" in data:
+                    return parse_snapshot(data)
+                if is_dbt_document(data):
                     return parse_dbt_manifest(data, source=source_name)
-        except json.JSONDecodeError:
-            pass
+            raise InvalidSQLError("Choose a dbt manifest or DataFlow graph JSON file.")
 
     if resolved_dialect == Dialect.AUTO:
         resolved_dialect = detect_dialect(source_name or None, sql)
 
     if resolved_dialect == Dialect.DENODO:
-        return parse_denodo(sql, source=source_name)
+        return DenodoParser(source_name, context=context).parse(sql)
     if resolved_dialect == Dialect.DBT:
         return parse_dbt_sql(sql, source=source_name)
-    return parse_sql_ast(sql, dialect=resolved_dialect, source=source_name)
+    return SqlAstParser(resolved_dialect, source_name, context=context).parse(sql)
 
 
 def parse_file(
@@ -69,23 +84,8 @@ def parse_file(
     if not file_path.is_file():
         raise FileNotFoundError(f"File not found: {file_path}")
 
-    content = file_path.read_text(encoding="utf-8", errors="replace")
-    resolved_dialect = _coerce_dialect(dialect)
-    if resolved_dialect == Dialect.AUTO:
-        resolved_dialect = detect_dialect(file_path, content)
-
-    if file_path.suffix.lower() == ".json":
-        data = json.loads(content)
-        if isinstance(data, dict):
-            if data.get("version") in GRAPH_VERSIONS and "nodes" in data and "edges" in data:
-                return DataFlowGraph.from_dict(data)
-            if is_dbt_manifest(content):
-                return parse_dbt_manifest(data, source=str(file_path))
-        raise InvalidSQLError(
-            f"JSON file {file_path} is neither a dbt manifest nor a DataFlowGraph."
-        )
-
-    return parse_sql(content, dialect=resolved_dialect, source_name=str(file_path))
+    content = read_source(file_path)
+    return parse_sql(content, dialect=dialect, source_name=str(file_path))
 
 
 def parse_directory(
@@ -110,23 +110,25 @@ def parse_directory(
     files = sorted(
         f
         for f in dir_path.rglob("*")
-        if f.is_file() and f.suffix.lower() in SUPPORTED_DIR_EXTENSIONS
+        if not f.is_symlink() and f.is_file() and f.suffix.lower() in SUPPORTED_DIR_EXTENSIONS
     )
     if not files:
         raise InvalidSQLError(f"No SQL/VQL files found in directory: {dir_path}")
 
     merged: DataFlowGraph | None = None
+    skipped: list[str] = []
+    context = ProjectionContext()
     for f in files:
         try:
-            g = parse_file(f, dialect=resolved_dialect)
+            g = _parse_document(read_source(f), resolved_dialect, str(f), context)
             merged = g if merged is None else merged.merge(g)
-        except InvalidSQLError as exc:
-            if merged is None:
-                continue
-            merged.warnings.append(f"{f.name}: {exc}")
+        except (InvalidSQLError, OSError) as exc:
+            skipped.append(f"{f.relative_to(dir_path)}: {exc}")
 
     if merged is None:
-        raise InvalidSQLError(f"No valid SQL/VQL statements parsed from {dir_path}")
+        raise InvalidSQLError(f"No valid SQL/VQL statements parsed from {dir_path}. {skipped[0]}")
+    context.finish(merged)
+    merged.warnings.extend(skipped)
     merged.source = str(dir_path)
     return merged
 

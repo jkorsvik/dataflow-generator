@@ -3,10 +3,75 @@ from __future__ import annotations
 import html
 import json
 import re
+from dataclasses import replace
 from importlib import resources
 
-from .graph import drop_order
-from .models import DataFlowGraph, Dialect, EdgeKind, NodeType
+from .graph import compute_stats, drop_order
+from .models import ColumnInfo, DataFlowGraph, Dialect, Edge, EdgeKind, Node, NodeType
+
+
+def structure_only_graph(graph: DataFlowGraph) -> DataFlowGraph:
+    """Keep named objects, typed columns and links without SQL or descriptive metadata.
+
+    Identifiers and type names remain visible. This does not anonymize the graph.
+    """
+    # An unaliased heading can contain a whole calculation. Redact both ends
+    # of each mapping without changing a same-named field on an unrelated table.
+    renamed: dict[tuple[str, str], str] = {}
+    for node in graph.nodes:
+        reserved = {c.name.lower() for c in node.columns}
+        number = 0
+        for col in node.columns:
+            if col.is_expression_name:
+                number += 1
+                while f"expression_{number}" in reserved:
+                    number += 1
+                renamed[node.id, col.name.lower()] = f"expression_{number}"
+
+    def heading(node_id: str, name: str) -> str:
+        return renamed.get((node_id, name.lower()), name)
+
+    result = DataFlowGraph(
+        source="DataFlow (structure only)",
+        version=graph.version,
+        dialect=graph.dialect,
+        warnings=["Parser warnings were omitted. Some dependencies may be missing."]
+        if graph.warnings
+        else [],
+        nodes=[
+            Node(
+                id=n.id,
+                label=n.label,
+                full_name=n.full_name,
+                type=n.type,
+                database=n.database,
+                schema=n.schema,
+                columns=[
+                    ColumnInfo(heading(n.id, c.name), c.data_type, c.is_pk, c.is_fk)
+                    for c in n.columns
+                ],
+            )
+            for n in graph.nodes
+        ],
+        edges=[
+            Edge(
+                e.source,
+                e.target,
+                e.kind,
+                [
+                    replace(
+                        m,
+                        source_column=heading(e.source, m.source_column),
+                        target_column=heading(e.target, m.target_column),
+                    )
+                    for m in e.column_lineage
+                ],
+            )
+            for e in graph.edges
+        ],
+    )
+    result.stats = compute_stats(result)
+    return result
 
 
 def _safe_json_for_script(payload: str) -> str:
@@ -27,11 +92,9 @@ def render_html(
         .joinpath("templates/viewer.html")
         .read_text(encoding="utf-8")
     )
-    resolved_title = title or (graph.source.split("/")[-1] if graph.source else "DataFlow")
+    resolved_title = (title or "").strip() or re.split(r"[/\\]", graph.source)[-1] or "DataFlow"
     resolved_theme = theme if theme in {"auto", "light", "dark"} else "auto"
     graph_dict = graph.to_dict()
-    graph_json = _safe_json_for_script(json.dumps(graph_dict))
-    focus_json = _safe_json_for_script(json.dumps(focus or []))
     payload_json = _safe_json_for_script(
         json.dumps(
             {
@@ -43,13 +106,9 @@ def render_html(
         )
     )
 
-    return (
-        template_text.replace("__DATAFLOW_PAYLOAD__", payload_json)
-        .replace("__TITLE__", html.escape(resolved_title))
-        .replace("__THEME__", resolved_theme)
-        .replace("__FOCUS_JSON__", focus_json)
-        .replace("__GRAPH_JSON__", graph_json)
-    )
+    # SQL and titles can contain marker names. Only substitute in the original template.
+    markers = {"__TITLE__": html.escape(resolved_title), "__DATAFLOW_PAYLOAD__": payload_json}
+    return re.sub(r"__TITLE__|__DATAFLOW_PAYLOAD__", lambda m: markers[m[0]], template_text)
 
 
 def _mermaid_id(raw: str) -> str:
@@ -98,6 +157,29 @@ def render_mermaid(graph: DataFlowGraph, *, direction: str = "LR") -> str:
     return "\n".join(lines)
 
 
+def _drop_name(name: str, dialect: Dialect) -> str | None:
+    """Only emit known identifier forms. Never treat imported names as SQL."""
+    parts = []
+    for part in name.split("."):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", part):
+            parts.append(part)
+        elif not re.fullmatch(r"[\w@#$ -]+", part) or part != part.strip() or "--" in part:
+            return None
+        elif dialect in {Dialect.MYSQL, Dialect.SPARK, Dialect.BIGQUERY}:
+            parts.append(f"`{part}`")
+        elif dialect == Dialect.TSQL:
+            parts.append(f"[{part}]")
+        elif dialect in {Dialect.AUTO, Dialect.DBT}:
+            return None
+        else:
+            parts.append(f'"{part}"')
+    return ".".join(parts)
+
+
+def _comment(text: str) -> str:
+    return " ".join(text.split()).replace("\0", "")
+
+
 def generate_drop_script(
     graph: DataFlowGraph,
     targets: list[str],
@@ -114,12 +196,12 @@ def generate_drop_script(
 
     lines: list[str] = [
         f"-- DataFlow DROP script ({resolved_dialect}) — reverse topological order",
-        f"-- Requested targets: {', '.join(targets)}",
+        f"-- Requested targets: {_comment(', '.join(targets))}",
     ]
     if cycle_groups:
         cycle_desc = "; ".join(" -> ".join(c) for c in cycle_groups)
         lines.append(
-            f"-- WARNING: Dependency cycles detected ({cycle_desc}). Review order manually."
+            f"-- WARNING: Dependency cycles detected ({_comment(cycle_desc)}). Review order manually."
         )
 
     if not ordered_nodes:
@@ -127,7 +209,9 @@ def generate_drop_script(
         return "\n".join(lines)
 
     cascade_suffix = (
-        " CASCADE" if cascade and resolved_dialect not in {Dialect.MYSQL, Dialect.TSQL} else ""
+        " CASCADE"
+        if cascade and resolved_dialect in {Dialect.POSTGRES, Dialect.REDSHIFT, Dialect.DUCKDB}
+        else ""
     )
     for node in ordered_nodes:
         if node.type == NodeType.DBT_MODEL:
@@ -136,20 +220,31 @@ def generate_drop_script(
                 continue
             if mat in {"table", "incremental"}:
                 obj_kw = "TABLE"
-            elif mat == "materialized_view" and resolved_dialect != Dialect.SNOWFLAKE:
+            elif mat == "materialized_view":
                 obj_kw = "MATERIALIZED VIEW"
             elif mat == "dynamic_table":
                 obj_kw = "DYNAMIC TABLE"
             else:
                 obj_kw = "VIEW"
-        elif node.type == NodeType.MATERIALIZED_VIEW and resolved_dialect != Dialect.SNOWFLAKE:
+        elif node.type == NodeType.MATERIALIZED_VIEW:
             obj_kw = "MATERIALIZED VIEW"
+        elif node.type == NodeType.DATASOURCE:
+            obj_kw = "DATASOURCE"
         elif node.type == NodeType.WRAPPER:
             obj_kw = "WRAPPER"
         elif node.type in {NodeType.VIEW, NodeType.BASE_VIEW}:
             obj_kw = "VIEW"
-        else:
+        elif node.type in {NodeType.TABLE, NodeType.DBT_SEED, NodeType.DBT_SNAPSHOT}:
             obj_kw = "TABLE"
-        lines.append(f"DROP {obj_kw} IF EXISTS {node.full_name}{cascade_suffix};")
+        else:
+            lines.append(
+                f"-- Skipped non-physical or unresolved object: {_comment(node.full_name)}"
+            )
+            continue
+        name = _drop_name(node.full_name, resolved_dialect)
+        if name is None:
+            lines.append(f"-- Skipped identifier requiring manual review: {_comment(node.id)}")
+            continue
+        lines.append(f"DROP {obj_kw} IF EXISTS {name}{cascade_suffix};")
 
     return "\n".join(lines)

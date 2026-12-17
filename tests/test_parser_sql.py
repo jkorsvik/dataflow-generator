@@ -160,3 +160,50 @@ def test_sql_invalid_raises() -> None:
         parse_sql("   ", dialect=Dialect.POSTGRES)
     with pytest.raises(InvalidSQLError):
         parse_sql("hello world no sql", dialect=Dialect.POSTGRES)
+
+
+def test_preserves_source_ddl_without_crossing_statement_boundaries() -> None:
+    create = "create view sale as\nselect 'a;b' AS tag, amount from raw_orders o"
+    later = "-- preserve this comment, too\nCREATE VIEW result AS select * from sale"
+    sql = f";{create};;\n{later}; -- trailing comment"
+    nodes = parse_sql(sql, dialect=Dialect.POSTGRES).node_map()
+    assert nodes["sale"].definition == create
+    assert nodes["result"].definition == later
+
+
+def test_preserves_snowflake_source_types_inside_ddl() -> None:
+    ddl = "CREATE TABLE raw.events (ts TIMESTAMP_NTZ, amount NUMBER(14,2))"
+    nodes = parse_sql(ddl + ";", dialect=Dialect.SNOWFLAKE).node_map()
+    assert nodes["raw.events"].definition == ddl
+
+
+@pytest.mark.parametrize(
+    "dialect", [Dialect.POSTGRES, Dialect.DUCKDB, Dialect.SQLITE, Dialect.BIGQUERY]
+)
+def test_preserves_declared_scalar_types_and_lengths(dialect: Dialect) -> None:
+    ddl = (
+        "CREATE TABLE other (name VARCHAR(8));"
+        "CREATE TABLE orders (id INT PRIMARY KEY, amount NUMERIC(12, 2) DEFAULT 10,"
+        " region VARCHAR(50) NOT NULL, units DECIMAL (14, 3));"
+    )
+    nodes = parse_sql(ddl, dialect=dialect).node_map()
+    assert [c.data_type for c in nodes["orders"].columns] == [
+        "INT",
+        "NUMERIC(12,2)",
+        "VARCHAR(50)",
+        "DECIMAL(14,3)",
+    ]
+    assert nodes["other"].columns[0].data_type == "VARCHAR(8)"
+
+
+def test_declared_types_exclude_comments_and_preserve_complex_type_modifiers() -> None:
+    ddl = (
+        'CREATE TABLE t ("beløp" NUMERIC(12, 2) /* private */ DEFAULT 0,'
+        " ids INTEGER[], stamp TIMESTAMP WITH TIME ZONE, code TEXT DEFAULT 'private');"
+    )
+    cols = parse_sql(ddl, dialect=Dialect.POSTGRES).node_map()["t"].columns
+    assert cols[0].name == "beløp"
+    assert cols[0].data_type.replace(" ", "") in {"NUMERIC(12,2)", "DECIMAL(12,2)"}
+    assert cols[1].data_type.endswith("[]")
+    assert "TZ" in cols[2].data_type or "WITH TIME ZONE" in cols[2].data_type
+    assert all("private" not in column.data_type for column in cols)

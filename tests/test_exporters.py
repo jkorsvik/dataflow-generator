@@ -3,8 +3,13 @@ from __future__ import annotations
 import json
 import re
 
-from data_flow_generator.exporters import generate_drop_script, render_html, render_mermaid
-from data_flow_generator.models import DataFlowGraph, Dialect
+from data_flow_generator.exporters import (
+    generate_drop_script,
+    render_html,
+    render_mermaid,
+    structure_only_graph,
+)
+from data_flow_generator.models import ColumnMapping, DataFlowGraph, Dialect
 from data_flow_generator.parsers import parse_sql
 
 
@@ -78,3 +83,124 @@ def test_render_mermaid_and_drop_script() -> None:
     vql_drop = generate_drop_script(vql_g, ["w1"])
     assert "DROP WRAPPER IF EXISTS w1;" in vql_drop
     assert "DROP VIEW IF EXISTS bv1;" in vql_drop
+
+
+def test_snowflake_medallion_contract() -> None:
+    from pathlib import Path
+
+    sample = Path(__file__).parents[1] / "examples/snowflake_medallion.sql"
+    graph = parse_sql(sample.read_text(), source_name=sample.name)
+    assert graph.dialect == Dialect.SNOWFLAKE
+    assert (len(graph.nodes), len(graph.edges)) == (19, 20)
+    target = "gold.mv_daily_gmv"
+    assert any(e.source == "gold.fct_orders" and e.target == target for e in graph.edges)
+    for include in (False, True):
+        sql = generate_drop_script(graph, [target], cascade=True, include_dependents=include)
+        expected = ["DROP MATERIALIZED VIEW IF EXISTS gold.mv_daily_gmv;"]
+        if include:
+            expected.insert(0, "DROP VIEW IF EXISTS gold.rpt_executive_kpis;")
+        assert [line for line in sql.splitlines() if line.startswith("DROP ")] == expected
+
+
+def test_html_preserves_markers_in_sql_and_title() -> None:
+    text = "__TITLE__ __GRAPH_JSON__ __THEME__ __FOCUS_JSON__ __DATAFLOW_PAYLOAD__"
+    sql = f"CREATE VIEW test AS SELECT '{text}' AS marker FROM orders"
+    graph = parse_sql(sql, dialect=Dialect.POSTGRES)
+    document = render_html(graph, title=text)
+    assert f"<title>{text}</title>" in document
+    raw = document.split('id="dataflow-payload" type="application/json">', 1)[1].split(
+        "</script>", 1
+    )[0]
+    assert json.loads(raw)["graph"] == graph.to_dict()
+
+
+def test_structure_only_excludes_all_descriptive_fields() -> None:
+    graph = parse_sql("CREATE TABLE costs(amount INT);", dialect=Dialect.POSTGRES)
+    node = graph.nodes[0]
+    node.metadata["owner"] = node.description = node.folder = graph.source = "private"
+    node.tags = ["private"]
+    graph.warnings = ["private"]
+    stripped = structure_only_graph(graph)
+    assert "private" not in stripped.to_json()
+    assert stripped.warnings
+    assert stripped.nodes[0].columns[0].data_type == node.columns[0].data_type
+    assert node.metadata["owner"] == "private"
+
+
+def test_unknown_transform_is_not_presented_as_a_value_copy() -> None:
+    graph = parse_sql("CREATE VIEW sales AS SELECT amount FROM orders", dialect=Dialect.POSTGRES)
+    graph.edges[0].column_lineage = [ColumnMapping("amount", "amount", "private formula")]
+    result = structure_only_graph(graph)
+    assert "private" not in result.to_json()
+    mapping = DataFlowGraph.from_dict(result.to_dict()).edges[0].column_lineage[0]
+    assert mapping.transform == "unknown"
+    assert (
+        ColumnMapping.from_dict({"source_column": "a", "target_column": "b"}).transform == "direct"
+    )
+
+
+def test_script_preview_handles_unusual_names_and_single_line_comments() -> None:
+    graph = parse_sql("CREATE TABLE orders(id INT);", dialect=Dialect.POSTGRES)
+    node = graph.nodes[0]
+    node.id = "order\nhistory"
+    node.full_name = "reports.Sales reports"
+    for dialect, name in [
+        (Dialect.POSTGRES, 'reports."Sales reports"'),
+        (Dialect.TSQL, "reports.[Sales reports]"),
+        (Dialect.MYSQL, "reports.`Sales reports`"),
+    ]:
+        sql = generate_drop_script(graph, [node.id], dialect=dialect)
+        assert f"DROP TABLE IF EXISTS {name};" in sql
+        assert len(sql.splitlines()) == 3
+    node.full_name = "invalid;"
+    skipped = generate_drop_script(graph, [node.id])
+    assert "manual review" in skipped
+    assert all(line.startswith("-- ") for line in skipped.splitlines())
+
+
+def test_structure_only_replaces_calculated_headings_and_mapping_endpoints() -> None:
+    sql = (
+        "CREATE TABLE sales(amount INT, expression_1 INT);"
+        "CREATE VIEW totals AS SELECT expression_1, SUM(amount * 29), 'private value' "
+        "FROM sales GROUP BY expression_1;"
+        "CREATE VIEW public_totals AS SELECT * FROM totals;"
+        'CREATE VIEW indirect AS SELECT "sum((amount * 29))" FROM public_totals;'
+        'SELECT "sum((amount * 29))" AS combined FROM indirect;'
+    )
+    original = parse_sql(sql, dialect="duckdb")
+    restored = parse_sql(original.to_json(), source_name="review.json")
+    assert restored.node_map()["totals"].columns[1].is_expression_name
+    stripped = structure_only_graph(restored)
+    export = stripped.to_json()
+    assert "private value" not in export
+    assert "amount * 29" not in export
+    assert "is_expression_name" not in export
+    assert "amount * 29" in restored.to_json()
+    for name in ("totals", "public_totals"):
+        assert [c.name for c in stripped.node_map()[name].columns] == [
+            "expression_1",
+            "expression_2",
+            "expression_3",
+        ]
+    assert ColumnMapping("amount", "expression_2", "aggregation") in next(
+        e.column_lineage for e in stripped.edges if e.source == "sales"
+    )
+    assert ColumnMapping("expression_2", "expression_2", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "totals"
+    )
+    assert ColumnMapping("expression_2", "expression_1", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "public_totals"
+    )
+    assert ColumnMapping("expression_1", "combined", "direct") in next(
+        e.column_lineage for e in stripped.edges if e.source == "indirect"
+    )
+
+
+def test_structure_only_keeps_unrelated_same_named_column() -> None:
+    graph = parse_sql(
+        'CREATE TABLE goods ("sum" INT);SELECT sum(price) FROM orders;',
+        dialect="postgres",
+    )
+    result = structure_only_graph(graph)
+    assert result.node_map()["goods"].columns[0].name == "sum"
+    assert result.node_map()["query::1"].columns[0].name == "expression_1"

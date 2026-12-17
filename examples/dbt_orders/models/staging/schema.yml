@@ -1,0 +1,15 @@
+version: 2
+sources:
+  - name: sales
+    schema: landing
+    tables:
+      - name: orders
+        identifier: raw_orders
+        columns:
+          - name: order_id
+            data_tests: [not_null, unique]
+          - name: customer_id
+          - name: ordered_at
+          - name: amount
+            description: Order value before discounts
+          - name: discount

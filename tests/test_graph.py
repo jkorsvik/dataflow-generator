@@ -114,3 +114,21 @@ def test_without_orphans_apply_main_db_and_resolve() -> None:
     resolved, missing = resolve_node_ids(g, ["V_ORDERS", "nonexistent"])
     assert resolved == ["stg.v_orders"]
     assert missing == ["nonexistent"]
+
+
+def test_deep_chain_and_disjoint_cycle_groups() -> None:
+    ids = [f"n{i:05d}" for i in range(12_500)]
+    graph = DataFlowGraph(
+        nodes=[Node(n, n, n, NodeType.TABLE) for n in ids],
+        edges=[Edge(a, b) for a, b in zip(ids, ids[1:], strict=False)],
+    )
+    assert compute_stats(graph).cycles == []
+    graph.edges += [
+        Edge(ids[3], ids[1]),
+        Edge(ids[-1], ids[-2]),
+        Edge(ids[1], ids[-1]),
+        Edge(ids[0], ids[0]),
+        Edge(ids[-1], "absent"),
+    ]
+    expected = [ids[1:4], ids[-2:]]
+    assert find_cycles(graph) == compute_stats(graph).cycles == expected
