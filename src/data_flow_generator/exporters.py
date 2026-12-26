@@ -133,8 +133,21 @@ def render_mermaid(graph: DataFlowGraph, *, direction: str = "LR") -> str:
             NodeType.DATASOURCE,
         }:
             lines.append(f'  {mid}[("{safe_label}")]')
-        elif node.type in {NodeType.CTE, NodeType.WRAPPER}:
+        elif node.type in {NodeType.DYNAMIC_TABLE, NodeType.DBT_EXPOSURE, NodeType.DBT_METRIC}:
+            lines.append(f'  {mid}(["{safe_label}"])')
+        elif node.type in {
+            NodeType.FUNCTION,
+            NodeType.PROCEDURE,
+            NodeType.TASK,
+            NodeType.MATERIALIZED_VIEW,
+            NodeType.DBT_SNAPSHOT,
+            NodeType.DBT_SEMANTIC_MODEL,
+        }:
+            lines.append(f'  {mid}[["{safe_label}"]]')
+        elif node.type in {NodeType.CTE, NodeType.WRAPPER, NodeType.STREAM, NodeType.STAGE}:
             lines.append(f'  {mid}{{{{"{safe_label}"}}}}')
+        elif node.type in {NodeType.DBT_ANALYSIS, NodeType.DBT_SAVED_QUERY}:
+            lines.append(f'  {mid}("{safe_label}")')
         else:
             lines.append(f'  {mid}["{safe_label}"]')
 
@@ -155,6 +168,79 @@ def render_mermaid(graph: DataFlowGraph, *, direction: str = "LR") -> str:
             lines.append(f"  {src} --> {tgt}")
 
     return "\n".join(lines)
+
+
+_NON_DROPPABLE_NODE_TYPES = frozenset(
+    {
+        NodeType.CTE,
+        NodeType.DBT_EXPOSURE,
+        NodeType.DBT_METRIC,
+        NodeType.DBT_SEMANTIC_MODEL,
+        NodeType.DBT_ANALYSIS,
+        NodeType.DBT_SAVED_QUERY,
+        NodeType.DATASOURCE,
+        NodeType.EXTERNAL,
+        NodeType.UNKNOWN,
+    }
+)
+
+
+def _drop_object_keyword(node_type: NodeType, mat: str, dialect: Dialect) -> str | None:
+    if node_type in _NON_DROPPABLE_NODE_TYPES:
+        return None
+    if node_type == NodeType.DYNAMIC_TABLE or mat in {
+        "dynamic_table",
+        "streaming_table",
+        "summary",
+    }:
+        if mat == "streaming_table":
+            return "STREAMING TABLE"
+        if dialect == Dialect.DENODO and mat == "summary":
+            return "SUMMARY"
+        return "DYNAMIC TABLE"
+    if mat == "materialized_view" or node_type == NodeType.MATERIALIZED_VIEW:
+        return "MATERIALIZED VIEW"
+    if mat == "external_table":
+        return "EXTERNAL TABLE"
+    if mat == "foreign_table":
+        return "FOREIGN TABLE"
+    if dialect == Dialect.DENODO and mat == "interface_view":
+        return "INTERFACE VIEW"
+    if dialect == Dialect.DENODO and mat == "materialized_table":
+        return "MATERIALIZED TABLE"
+    if dialect == Dialect.DENODO and mat == "remote_table":
+        return "REMOTE TABLE"
+    if node_type == NodeType.FUNCTION:
+        return "MACRO" if mat == "macro" else "FUNCTION"
+    if node_type == NodeType.PROCEDURE:
+        return "PROCEDURE"
+    if node_type == NodeType.STREAM:
+        return "STREAM"
+    if node_type == NodeType.TASK:
+        return "TASK"
+    if node_type == NodeType.STAGE:
+        return "STAGE"
+    if node_type == NodeType.WRAPPER:
+        return "WRAPPER"
+    if node_type in {NodeType.VIEW, NodeType.BASE_VIEW} or mat in {
+        "view",
+        "temp_view",
+        "secure_view",
+    }:
+        return "VIEW"
+    if node_type == NodeType.DBT_MODEL:
+        if mat in {"table", "incremental", "microbatch"}:
+            return "TABLE"
+        if mat == "materialized_view":
+            return "MATERIALIZED VIEW"
+        if mat == "dynamic_table":
+            return "DYNAMIC TABLE"
+        if mat == "streaming_table":
+            return "STREAMING TABLE"
+        return "VIEW"
+    if node_type in {NodeType.TABLE, NodeType.DBT_SEED, NodeType.DBT_SNAPSHOT}:
+        return "TABLE"
+    return None
 
 
 def _drop_name(name: str, dialect: Dialect) -> str | None:
@@ -214,29 +300,11 @@ def generate_drop_script(
         else ""
     )
     for node in ordered_nodes:
-        if node.type == NodeType.DBT_MODEL:
-            mat = str(node.metadata.get("materialized") or "").strip().lower()
-            if mat == "ephemeral":
-                continue
-            if mat in {"table", "incremental"}:
-                obj_kw = "TABLE"
-            elif mat == "materialized_view":
-                obj_kw = "MATERIALIZED VIEW"
-            elif mat == "dynamic_table":
-                obj_kw = "DYNAMIC TABLE"
-            else:
-                obj_kw = "VIEW"
-        elif node.type == NodeType.MATERIALIZED_VIEW:
-            obj_kw = "MATERIALIZED VIEW"
-        elif node.type == NodeType.DATASOURCE:
-            obj_kw = "DATASOURCE"
-        elif node.type == NodeType.WRAPPER:
-            obj_kw = "WRAPPER"
-        elif node.type in {NodeType.VIEW, NodeType.BASE_VIEW}:
-            obj_kw = "VIEW"
-        elif node.type in {NodeType.TABLE, NodeType.DBT_SEED, NodeType.DBT_SNAPSHOT}:
-            obj_kw = "TABLE"
-        else:
+        mat = str(node.metadata.get("materialized") or "").strip().lower()
+        if mat == "ephemeral":
+            continue
+        obj_kw = _drop_object_keyword(node.type, mat, resolved_dialect)
+        if obj_kw is None:
             lines.append(
                 f"-- Skipped non-physical or unresolved object: {_comment(node.full_name)}"
             )

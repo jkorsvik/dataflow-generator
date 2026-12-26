@@ -1159,13 +1159,55 @@ class DenodoParser:
                 self._add_edge(ep1_id, ep2_id, EdgeKind.ASSOCIATION)
             return
 
-        # CREATE [OR REPLACE] [INTERFACE] VIEW | [MATERIALIZED|EXTERNAL|TEMPORARY|TEMP] TABLE
+        # CREATE [OR REPLACE] [VQL] PROCEDURE <name> ...
+        if tokens[pos].is_kw("VQL") and pos + 1 < n and tokens[pos + 1].is_kw("PROCEDURE"):
+            pos += 1
+        if tokens[pos].is_kw("PROCEDURE"):
+            pos += 1
+            parts, header_end = _read_dotted_ident(tokens, pos)
+            if not parts:
+                return
+            if header_end < n and tokens[header_end].is_sym("("):
+                end_p = _match_paren_tokens(tokens, header_end)
+                if end_p != -1:
+                    header_end = end_p + 1
+            folders = self._extract_kv_string(tokens, "FOLDER")
+            descs = self._extract_kv_string(tokens, "DESCRIPTION")
+            proc_id = self._register_node(
+                ".".join(parts),
+                NodeType.PROCEDURE,
+                is_dependency=False,
+                definition=raw_stmt,
+                folder=folders[-1].strip() if folders else "",
+                description=descs[-1].strip() if descs else "",
+            )
+            proc_db = self.nodes[proc_id].database if proc_id in self.nodes else ""
+            if proc_id in self.nodes:
+                self.nodes[proc_id].metadata["materialized"] = "procedure"
+            for k in range(header_end, n):
+                if tokens[k].is_kw("SELECT"):
+                    self._parse_query_tokens(tokens[k:], proc_id, proc_db, {})
+                    break
+            return
+
+        # CREATE [OR REPLACE] SUMMARY | [INTERFACE] VIEW | [MATERIALIZED|EXTERNAL|TEMPORARY|TEMP|REMOTE] TABLE
         is_view = False
         is_table = False
-        if tokens[pos].is_kw("INTERFACE"):
+        is_summary = False
+        mat_mod = ""
+        if tokens[pos].is_kw("SUMMARY"):
+            is_summary = True
+            mat_mod = "summary"
             pos += 1
-        if pos < n and tokens[pos].is_kw("VIEW"):
+        elif tokens[pos].is_kw("INTERFACE"):
+            pos += 1
+            if pos < n and tokens[pos].is_kw("VIEW"):
+                is_view = True
+                mat_mod = "interface_view"
+                pos += 1
+        elif pos < n and tokens[pos].is_kw("VIEW"):
             is_view = True
+            mat_mod = "view"
             pos += 1
         else:
             while pos < n and tokens[pos].lower in {
@@ -1173,13 +1215,23 @@ class DenodoParser:
                 "external",
                 "temporary",
                 "temp",
+                "remote",
             }:
+                kw_low = tokens[pos].lower
+                if kw_low == "materialized":
+                    mat_mod = "materialized_table"
+                elif kw_low == "external":
+                    mat_mod = "external_table"
+                elif kw_low in {"temporary", "temp"}:
+                    mat_mod = "temp_table"
+                elif kw_low == "remote":
+                    mat_mod = "remote_table"
                 pos += 1
             if pos < n and tokens[pos].is_kw("TABLE"):
                 is_table = True
                 pos += 1
 
-        if not (is_view or is_table):
+        if not (is_view or is_table or is_summary):
             return
 
         name_parts, header_end = _read_dotted_ident(tokens, pos)
@@ -1235,9 +1287,11 @@ class DenodoParser:
             for w in wrapper_refs
             if w[-1].lower() != target_base_lower or ".".join(w).lower() in self.id_lookup
         ]
-        if is_view:
+        if is_summary:
+            target_type = NodeType.DYNAMIC_TABLE
+        elif is_view:
             target_type = NodeType.VIEW
-        elif distinct_wrappers and not dlq_vals:
+        elif not mat_mod and distinct_wrappers and not dlq_vals:
             target_type = NodeType.BASE_VIEW
         else:
             target_type = NodeType.TABLE
@@ -1253,6 +1307,18 @@ class DenodoParser:
         )
         if not target_id:
             return
+        eff_mat = mat_mod or ("base_view" if target_type == NodeType.BASE_VIEW else "")
+        if eff_mat and target_id in self.nodes:
+            self.nodes[target_id].metadata["materialized"] = eff_mat
+        cache_mode = ""
+        for k in range(header_end, n - 1):
+            if tokens[k].is_kw("CACHE"):
+                if tokens[k + 1].is_kw("FULL"):
+                    cache_mode = "full"
+                elif tokens[k + 1].is_kw("PARTIAL"):
+                    cache_mode = "partial"
+        if cache_mode and target_id in self.nodes:
+            self.nodes[target_id].metadata["cache_mode"] = cache_mode
         target_db = self.nodes[target_id].database
 
         # Wire WRAPPER_SOURCE edges for distinct external wrappers
