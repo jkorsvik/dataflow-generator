@@ -33,6 +33,12 @@ class NodeType(StrEnum):
     TABLE = "table"
     VIEW = "view"
     MATERIALIZED_VIEW = "materialized_view"
+    DYNAMIC_TABLE = "dynamic_table"
+    FUNCTION = "function"
+    PROCEDURE = "procedure"
+    STREAM = "stream"
+    TASK = "task"
+    STAGE = "stage"
     CTE = "cte"
     DATASOURCE = "datasource"
     WRAPPER = "wrapper"
@@ -41,8 +47,10 @@ class NodeType(StrEnum):
     DBT_SOURCE = "dbt_source"
     DBT_SEED = "dbt_seed"
     DBT_SNAPSHOT = "dbt_snapshot"
+    DBT_ANALYSIS = "dbt_analysis"
     DBT_EXPOSURE = "dbt_exposure"
     DBT_METRIC = "dbt_metric"
+    DBT_SAVED_QUERY = "dbt_saved_query"
     DBT_SEMANTIC_MODEL = "dbt_semantic_model"
     EXTERNAL = "external"
     UNKNOWN = "unknown"
@@ -63,20 +71,28 @@ class EdgeKind(StrEnum):
 NODE_TYPE_PRIORITY: dict[NodeType, int] = {
     NodeType.UNKNOWN: 0,
     NodeType.EXTERNAL: 1,
-    NodeType.DATASOURCE: 2,
-    NodeType.WRAPPER: 2,
-    NodeType.TABLE: 3,
-    NodeType.BASE_VIEW: 4,
-    NodeType.VIEW: 4,
-    NodeType.MATERIALIZED_VIEW: 5,
-    NodeType.DBT_SOURCE: 5,
-    NodeType.DBT_SEED: 6,
-    NodeType.DBT_SNAPSHOT: 6,
-    NodeType.DBT_MODEL: 7,
-    NodeType.DBT_SEMANTIC_MODEL: 7,
-    NodeType.DBT_METRIC: 7,
-    NodeType.DBT_EXPOSURE: 7,
-    NodeType.CTE: 8,
+    NodeType.STAGE: 2,
+    NodeType.CTE: 2,
+    NodeType.DATASOURCE: 3,
+    NodeType.WRAPPER: 4,
+    NodeType.TABLE: 5,
+    NodeType.BASE_VIEW: 6,
+    NodeType.VIEW: 7,
+    NodeType.MATERIALIZED_VIEW: 8,
+    NodeType.DYNAMIC_TABLE: 9,
+    NodeType.FUNCTION: 9,
+    NodeType.PROCEDURE: 9,
+    NodeType.STREAM: 9,
+    NodeType.TASK: 9,
+    NodeType.DBT_SOURCE: 9,
+    NodeType.DBT_SEED: 10,
+    NodeType.DBT_SNAPSHOT: 11,
+    NodeType.DBT_ANALYSIS: 11,
+    NodeType.DBT_MODEL: 12,
+    NodeType.DBT_SEMANTIC_MODEL: 13,
+    NodeType.DBT_METRIC: 14,
+    NodeType.DBT_SAVED_QUERY: 14,
+    NodeType.DBT_EXPOSURE: 15,
 }
 
 
@@ -325,7 +341,13 @@ def _merge_node(existing: Node, incoming: Node) -> Node:
 
     merged_tags = sorted(set(existing.tags) | set(incoming.tags))
     merged_cols = merge_columns(existing.columns, incoming.columns)
-    merged_meta = {**existing.metadata, **incoming.metadata}
+    merged_meta = dict(existing.metadata)
+    for k, v in incoming.metadata.items():
+        if v is None or (isinstance(v, str) and not v.strip()):
+            if k not in merged_meta:
+                merged_meta[k] = v
+            continue
+        merged_meta[k] = v
 
     return Node(
         id=existing.id,

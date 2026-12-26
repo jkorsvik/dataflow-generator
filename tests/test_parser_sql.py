@@ -96,8 +96,10 @@ def test_snowflake_dynamic_table_and_secure_view() -> None:
     """
     graph = parse_sql(sql, dialect=Dialect.SNOWFLAKE)
     nodes = graph.node_map()
-    assert nodes["prod.mart.dt_revenue"].type == NodeType.MATERIALIZED_VIEW
+    assert nodes["prod.mart.dt_revenue"].type == NodeType.DYNAMIC_TABLE
+    assert nodes["prod.mart.dt_revenue"].metadata.get("materialized") == "dynamic_table"
     assert nodes["prod.mart.v_revenue"].type == NodeType.VIEW
+    assert nodes["prod.mart.v_revenue"].metadata.get("materialized") == "secure_view"
     assert ("prod.raw.payments", "prod.mart.dt_revenue") in _pairs(graph)
     assert ("prod.mart.dt_revenue", "prod.mart.v_revenue") in _pairs(graph)
 

@@ -12,6 +12,8 @@ NON_DROPPABLE_DEFAULT_TYPES = frozenset(
         NodeType.DBT_EXPOSURE,
         NodeType.DBT_METRIC,
         NodeType.DBT_SEMANTIC_MODEL,
+        NodeType.DBT_ANALYSIS,
+        NodeType.DBT_SAVED_QUERY,
         NodeType.DATASOURCE,
     }
 )
